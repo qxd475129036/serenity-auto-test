@@ -53,11 +53,11 @@ export function AppHeader() {
       {openGroup && (
         <div
           aria-hidden="true"
-          className="fixed inset-x-0 top-14 bottom-0 z-30 animate-in bg-black/20 backdrop-blur-xs duration-200 fade-in-0"
+          className="fixed inset-x-0 top-14 bottom-0 z-30 animate-in bg-black/30 duration-200 fade-in-0"
         />
       )}
 
-      <header className="sticky top-0 z-40 border-b bg-background/80 backdrop-blur">
+      <header className="sticky top-0 z-40 border-b bg-background/95 shadow-[0_1px_2px_0_rgb(0_0_0/0.04)]">
         <div className="mx-auto flex h-14 w-[80%] min-w-[1440px] items-center gap-3 px-4 sm:px-6 lg:px-8">
           <Brand />
 
