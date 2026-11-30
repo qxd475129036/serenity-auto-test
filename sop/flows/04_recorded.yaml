@@ -1,0 +1,28 @@
+version: 1
+name: 录制登录
+description: 由 sop record 录制
+env: dev
+locators:
+  username:
+    testid: username
+  password:
+    testid: password
+  login-button:
+    testid: login-button
+steps:
+- action: goto
+  name: 打开页面
+  url: '{{env.base_url}}'
+- action: fill
+  name: 输入 username
+  target: username
+  value: admin
+- action: fill
+  name: 输入 password
+  target: password
+  value: '{{env.password}}'
+- action: screenshot
+  name: 截图 1
+- action: click
+  name: 点击 login-button
+  target: login-button

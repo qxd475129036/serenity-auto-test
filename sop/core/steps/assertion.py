@@ -91,6 +91,7 @@ def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
                     )
                 except LocatorTimeout as exc:
                     raise StepAssertion(str(exc)) from exc
+                ctx.record_locator(resolved.strategy, params.target)
                 ctx.log(f"定位命中: {resolved.strategy}（{params.target.describe()}）")
                 locator = resolved.first
 

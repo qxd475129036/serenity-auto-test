@@ -49,7 +49,7 @@ class NullConsole(Console):
 
 
 class FakeEvidence:
-    def capture_failure(self, page, label):  # type: ignore[no-untyped-def]
+    def capture_failure(self, page, label, index=None):  # type: ignore[no-untyped-def]
         return FailureEvidence(None, None, None, None, "", "")
 
 

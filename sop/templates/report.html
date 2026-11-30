@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="{{ lang }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -25,8 +25,9 @@
     margin: 0;
     background: var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
-      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+      "Hiragino Sans", "Noto Sans CJK SC", "Noto Sans CJK JP",
+      "PingFang SC", "Microsoft YaHei", sans-serif;
     font-size: 14px;
     line-height: 1.6;
   }
@@ -84,14 +85,72 @@
   .overview a { color: var(--blue); text-decoration: none; }
   .overview a:hover { text-decoration: underline; }
 
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .filters .label { color: var(--muted); font-size: 12px; }
+  .filters button {
+    cursor: pointer;
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--text);
+    border-radius: 999px;
+    padding: 4px 12px;
+    font-size: 12px;
+  }
+  .filters button.active { background: var(--blue-bg); border-color: #c7d7fe; color: var(--blue); }
+
+  .strategy-card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 14px 16px;
+    margin-bottom: 20px;
+  }
+  .strategy-card .head { display: flex; justify-content: space-between; align-items: baseline; }
+  .strategy-card h3 { margin: 0; font-size: 14px; }
+  .strategy-card .hint { color: var(--muted); font-size: 12px; }
+  .strategy-bars { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+  .strategy-bar {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-size: 12px;
+    background: #fafbfc;
+  }
+  .strategy-bar.fallback { border-color: #fedf89; background: var(--amber-bg); }
+  .strategy-bar .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--blue); }
+  .strategy-bar .count { font-weight: 650; margin-left: 6px; }
+
   .flow-card {
     background: var(--card);
     border: 1px solid var(--line);
     border-radius: 12px;
-    padding: 22px 22px 14px;
     margin-bottom: 20px;
   }
+  .flow-card > summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 18px 44px 18px 22px;
+    position: relative;
+  }
+  .flow-card > summary::-webkit-details-marker { display: none; }
+  .flow-card > summary::after {
+    content: "▾";
+    color: var(--muted);
+    position: absolute;
+    right: 20px;
+    top: 24px;
+  }
+  .flow-card[open] > summary::after { content: "▴"; }
+  .flow-card > summary:hover { background: #fafbfc; }
+  .flow-card .flow-body { padding: 0 22px 14px; }
   .flow-card.failed { border-color: #fecdca; }
+  .flow-card.hidden { display: none; }
   .flow-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
   .flow-head h2 { font-size: 18px; margin: 0; display: flex; align-items: center; gap: 8px; }
   .flow-head .desc { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
@@ -204,6 +263,8 @@
   }
   .shots img:hover { border-color: #93c5fd; }
   .shots figcaption { color: var(--muted); font-size: 11px; margin-top: 3px; max-width: 236px; }
+  .shot-link { display: inline-block; font-size: 12px; color: var(--blue); text-decoration: none; }
+  .shot-link:hover { text-decoration: underline; }
   .missing { width: 236px; height: 90px; display: flex; align-items: center; justify-content: center; color: var(--muted); border: 1px dashed var(--line); border-radius: 7px; font-size: 12px; }
 
   .failure {
@@ -276,51 +337,77 @@
 <body>
 <div class="page">
   <header>
-    <div class="eyebrow">sop · browser RPA report</div>
+    <div class="eyebrow">{{ _t["brand"] }}</div>
     <h1>{{ title }}</h1>
     <div class="meta">
-      <span>生成于 {{ generated_at }}</span>
+      <span>{{ _t["generated_at"].format(time=generated_at) }}</span>
       <span>sop v{{ tool_version }}</span>
-      {% if batch %}<span>批量执行 · {{ totals.flows }} 个流程</span>{% endif %}
-      <span>截图策略 {{ flows[0].shots }}</span>
+      {% if batch %}<span>{{ _t["batch"].format(count=totals.flows) }}</span>{% endif %}
+      <span>{{ _t["shots_policy"].format(name=flows[0].shots) }}</span>
     </div>
   </header>
 
   <section class="summary">
     <div class="card verdict {{ 'ok' if totals.ok else 'bad' }}">
-      <div class="label">总体结果</div>
-      <div class="value">{{ '全部通过' if totals.ok else '存在失败' }}</div>
-      <div class="sub">{{ totals.flows_passed }} / {{ totals.flows }} 个流程通过</div>
+      <div class="label">{{ _t["summary.total_ok"] }}</div>
+      <div class="value">{{ _t["summary.all_passed"] if totals.ok else _t["summary.has_failed"] }}</div>
+      <div class="sub">{{ _t["summary.flow_ratio"].format(passed=totals.flows_passed, total=totals.flows) }}</div>
     </div>
     <div class="card">
-      <div class="label">步骤</div>
+      <div class="label">{{ _t["summary.steps"] }}</div>
       <div class="value">{{ totals.passed }}<span class="unit"> / {{ totals.steps }}</span></div>
       <div class="sub">
-        失败 {{ totals.failed }}{% if totals.warn %} · 警告 {{ totals.warn }}{% endif %}{% if totals.skipped %} · 跳过 {{ totals.skipped }}{% endif %}
+        {%- set warn_txt = " · " ~ _t["status.warn"] ~ " " ~ totals.warn if totals.warn else "" -%}
+        {%- set skip_txt = " · " ~ _t["status.skipped"] ~ " " ~ totals.skipped if totals.skipped else "" -%}
+        {{ _t["summary.fail_warn_skip"].format(f=totals.failed, warn=warn_txt, skip=skip_txt) }}
       </div>
     </div>
     <div class="card">
-      <div class="label">总耗时</div>
+      <div class="label">{{ _t["summary.duration"] }}</div>
       <div class="value">{{ totals.duration_text }}</div>
     </div>
     <div class="card">
-      <div class="label">环境</div>
+      <div class="label">{{ _t["summary.env"] }}</div>
       <div class="value small">{{ flows[0].env }}</div>
-      <div class="sub">{{ flows[0].base_url or '未配置 base_url' }}</div>
+      <div class="sub">{{ flows[0].base_url or _t["summary.base_url_missing"] }}</div>
     </div>
   </section>
+
+  <div class="filters">
+    <span class="label">{{ _t["filter"] }}</span>
+    <button type="button" class="active" data-filter="all">{{ _t["overview.all"] }} {{ totals.flows }}</button>
+    <button type="button" data-filter="failed">{{ _t["overview.failed"] }} {{ totals.flows_failed }}</button>
+    <button type="button" data-filter="warn">{{ _t["overview.warn"] }} {{ totals.warn }}</button>
+  </div>
+
+  {% if totals.strategies %}
+  <div class="strategy-card">
+    <div class="head">
+      <h3>{{ _t["summary.title"] }}</h3>
+      <span class="hint">{{ _t["summary.fallback"].format(rate=totals.fallback_rate) }}</span>
+    </div>
+    <div class="strategy-bars">
+      {% for row in totals.strategies %}
+      <div class="strategy-bar{% if row.fallback %} fallback{% endif %}">
+        <span class="name">{{ row.name }}</span><span class="count">{{ row.count }}</span>
+        <span class="hint">{{ row.share }}</span>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
 
   {% if batch %}
   <table class="overview">
     <thead>
-      <tr><th>流程</th><th>结果</th><th>步骤</th><th>耗时</th><th>报告目录</th></tr>
+      <tr><th>{{ _t["overview.th_flow"] }}</th><th>{{ _t["overview.th_result"] }}</th><th>{{ _t["overview.th_steps"] }}</th><th>{{ _t["overview.th_duration"] }}</th><th>{{ _t["overview.th_report"] }}</th></tr>
     </thead>
     <tbody>
       {% for flow in flows %}
       <tr>
         <td><a href="#flow-{{ loop.index }}">{{ flow.name }}</a></td>
         <td><span class="status {{ flow.status }}">{{ flow.status_text }}</span></td>
-        <td>{{ flow.stats.passed }} / {{ flow.stats.total }}{% if flow.stats.failed %}（失败 {{ flow.stats.failed }}）{% endif %}</td>
+        <td>{{ flow.stats.passed }} / {{ flow.stats.total }}{% if flow.stats.failed %}{{ _t["overview.failed_marker"].format(count=flow.stats.failed) }}{% endif %}</td>
         <td>{{ flow.duration_text }}</td>
         <td class="chip mono">{{ flow.run_dir }}</td>
       </tr>
@@ -330,26 +417,39 @@
   {% endif %}
 
   {% for flow in flows %}
-  <section class="flow-card {{ 'failed' if not flow.ok else '' }}" id="flow-{{ loop.index }}">
-    <div class="flow-head">
-      <div>
-        <h2><span class="dot {{ flow.status }}"></span>{{ flow.name }}</h2>
-        {% if flow.description %}<p class="desc">{{ flow.description }}</p>{% endif %}
+  <details class="flow-card {{ 'failed' if not flow.ok else '' }}" id="flow-{{ loop.index }}"
+           data-status="{{ 'failed' if not flow.ok else 'passed' }}"
+           data-warn="{{ 1 if flow.stats.warn else 0 }}"
+           {% if not flow.ok %}open{% endif %}>
+    <summary>
+      <div class="flow-head">
+        <div>
+          <h2><span class="dot {{ flow.status }}"></span>{{ flow.name }}</h2>
+          {% if flow.description %}<p class="desc">{{ flow.description }}</p>{% endif %}
+        </div>
+        <div class="flow-verdict {{ flow.status }}">{{ flow.status_text }}</div>
       </div>
-      <div class="flow-verdict {{ flow.status }}">{{ flow.status_text }}</div>
-    </div>
+    </summary>
+    <div class="flow-body">
 
     <div class="chips">
-      <span class="chip">env: {{ flow.env }}</span>
+      <span class="chip">{{ _t["chip.env"].format(name=flow.env) }}</span>
       <span class="chip">{{ flow.browser }} · {{ flow.headed_text }}</span>
-      <span class="chip">截图策略: {{ flow.shots }}</span>
-      <span class="chip">耗时 {{ flow.duration_text }}</span>
-      <span class="chip">起始 {{ flow.started_text }}</span>
+      <span class="chip">{{ _t["chip.shots"].format(name=flow.shots) }}</span>
+      <span class="chip">{{ _t["chip.duration"].format(time=flow.duration_text) }}</span>
+      <span class="chip">{{ _t["chip.started"].format(time=flow.started_text) }}</span>
+      {% if flow.strategy_counts %}<span class="chip">{{ _t["chip.fallback"].format(rate=flow.fallback_text) }}</span>{% endif %}
       <span class="chip mono">{{ flow.run_dir }}</span>
-      {% if flow.trace %}<a class="chip link" href="{{ flow.trace }}">trace.zip</a>{% endif %}
+      {% if flow.trace %}<a class="chip link" href="{{ flow.trace }}">{{ _t["chip.trace"] }}</a>{% else %}<span class="chip mono">{{ _t["chip.no_trace"] }}</span>{% endif %}
     </div>
 
     {% if flow.error %}<div class="error-banner">{{ flow.error }}</div>{% endif %}
+    {% if flow.error_detail and flow.error_detail != flow.error %}
+    <details class="logs">
+      <summary>{{ _t["details_error"] }}</summary>
+      <pre>{{ flow.error_detail }}</pre>
+    </details>
+    {% endif %}
     {% for warning in flow.warnings %}<div class="warn-banner">{{ warning }}</div>{% endfor %}
 
     <div class="timeline">
@@ -361,21 +461,28 @@
             <span class="action">{{ step.action }}</span>
             <span class="step-name">{{ step.name }}</span>
             <span class="status {{ step.status }}">{{ step.status_text }}</span>
-            <span class="time">{{ step.duration_text }}{% if step.retried %} · 尝试 {{ step.attempts }} 次{% endif %}</span>
+            <span class="time">{{ step.duration_text }}{% if step.retried %} {{ _t["attempts_marker"].format(n=step.attempts) }}{% endif %}</span>
           </div>
 
           {% if step.error %}<div class="step-error">{{ step.error }}</div>{% endif %}
+          {% if step.error_detail and step.error_detail != step.error %}
+          <details class="logs">
+            <summary>{{ _t["details_error"] }}</summary>
+            <pre>{{ step.error_detail }}</pre>
+          </details>
+          {% endif %}
+          {% for warning in step.warnings %}<div class="warn-banner">{{ warning }}</div>{% endfor %}
 
           {% if step.shots %}
           <div class="shots">
             {% for shot in step.shots %}
             <figure>
               {% if shot.src %}
-              <img class="shot" src="{{ shot.src }}" alt="{{ shot.label }}" loading="lazy">
+              <a href="{{ shot.href }}" target="_blank" rel="noopener"><img class="shot" src="{{ shot.src }}" alt="{{ shot.label }}" loading="lazy"></a>
               {% else %}
-              <div class="missing">图片缺失</div>
+              <a class="shot-link" href="{{ shot.href }}" target="_blank" rel="noopener">{{ _t["figure_open_original"].format(name=shot.file) }}</a>
               {% endif %}
-              <figcaption>{{ shot.label }}{% if shot.full_page %} · 全页{% endif %}</figcaption>
+              <figcaption>{{ shot.label }}{% if shot.full_page %} · {{ _t["figure_full_page"] }}{% endif %}</figcaption>
             </figure>
             {% endfor %}
           </div>
@@ -383,26 +490,31 @@
 
           {% if step.failure %}
           <div class="failure">
-            <div class="failure-title">失败现场</div>
+            <div class="failure-title">{{ _t["failure_title"] }}</div>
             <div class="failure-grid">
               <div>
-                <div class="sub-title">控制台错误</div>
+                <div class="sub-title">{{ _t["failure.console"] }}</div>
                 <pre>{{ step.failure.console }}</pre>
               </div>
+              {% if step.failure.html_excerpt or step.failure.html_file %}
               <div>
-                <div class="sub-title">DOM 快照（failure.html）</div>
-                <details open>
-                  <summary>展开 DOM 内容（最多 300KB）</summary>
+                <div class="sub-title">
+                  {{ _t["failure.dom"] }}
+                  {% if step.failure.html_file %}<a class="shot-link" href="{{ step.failure.html_file }}" target="_blank" rel="noopener">{{ _t["failure.dom_file"] }}</a>{% endif %}
+                </div>
+                <details>
+                  <summary>{{ _t["failure.dom_open"] }}</summary>
                   <pre class="dom">{{ step.failure.html_excerpt }}</pre>
                 </details>
               </div>
+              {% endif %}
             </div>
           </div>
           {% endif %}
 
           {% if step.logs %}
           <details class="logs">
-            <summary>执行日志（{{ step.logs|length }} 条）</summary>
+            <summary>{{ _t["logs_title"].format(n=step.logs|length) }}</summary>
             <pre>{% for line in step.logs %}{{ line }}
 {% endfor %}</pre>
           </details>
@@ -414,20 +526,21 @@
 
     {% if flow.console_errors %}
     <details class="logs flow-console">
-      <summary>页面控制台错误（{{ flow.console_errors|length }} 条）</summary>
+      <summary>{{ _t["page_console_errors"].format(n=flow.console_errors|length) }}</summary>
       <pre>{% for line in flow.console_errors %}{{ line }}
 {% endfor %}</pre>
     </details>
     {% endif %}
-  </section>
+    </div>
+  </details>
   {% endfor %}
 
-  <footer>由 sop v{{ tool_version }} 生成 · {{ generated_at }}</footer>
+  <footer>{{ _t["footer"].format(v=tool_version, time=generated_at) }}</footer>
 </div>
 
 <dialog id="lightbox">
-  <form method="dialog"><button class="close">关闭</button></form>
-  <img id="lightbox-img" alt="截图预览">
+  <form method="dialog"><button class="close">{{ _t["lightbox_close"] }}</button></form>
+  <img id="lightbox-img" alt="{{ _t['lightbox_alt'] }}">
 </dialog>
 <script>
   (function () {
@@ -445,6 +558,31 @@
     });
     dialog.addEventListener('click', function (event) {
       if (event.target === dialog) dialog.close();
+    });
+
+    document.querySelectorAll('.overview a[href^="#flow-"]').forEach(function (link) {
+      link.addEventListener('click', function () {
+        var target = document.querySelector(link.getAttribute('href'));
+        if (target && target.tagName === 'DETAILS') target.setAttribute('open', '');
+      });
+    });
+
+    var flows = Array.prototype.slice.call(document.querySelectorAll('.flow-card'));
+    var buttons = Array.prototype.slice.call(document.querySelectorAll('.filters button'));
+    buttons.forEach(function (button) {
+      button.addEventListener('click', function () {
+        var mode = button.getAttribute('data-filter');
+        buttons.forEach(function (item) { item.classList.toggle('active', item === button); });
+        flows.forEach(function (flow) {
+          var status = flow.getAttribute('data-status');
+          var warn = flow.getAttribute('data-warn') === '1';
+          var show = mode === 'all' ||
+            (mode === 'failed' && status === 'failed') ||
+            (mode === 'warn' && warn);
+          flow.classList.toggle('hidden', !show);
+          if (show && mode !== 'all' && status === 'failed') flow.setAttribute('open', '');
+        });
+      });
     });
   })();
 </script>

@@ -30,6 +30,8 @@ sop/
 ├── scripts/               # run 动作的自定义脚本
 ├── data/                  # 测试数据（按需使用）
 ├── configs/               # env.<name>.yaml
+├── .env.example           # 本地环境变量模板（复制为 .env 后 source）
+├── .gitignore             # 已忽略 .env，敏感值不会 commit
 ├── templates/report.html  # 报告模板
 ├── runs/                  # 每次执行的产物
 └── pyproject.toml
@@ -67,50 +69,149 @@ browser:
   test_id_attribute: data-test   # SauceDemo 使用 data-test
 ```
 
-`${SAUCEDEMO_PASSWORD}` 会在加载配置时从进程环境变量读取；变量名含
-`PASS / SECRET / TOKEN / KEY / CREDENTIAL` 的值会自动登记为敏感值，
-在终端日志、报告、DOM 快照中统一替换成 `***`。
+`${SAUCEDEMO_PASSWORD}` 采用**惰性解析**：只有流程真正访问 `{{env.password}}`
+时才读取进程环境变量。因此只跑 `03_reuse_login` 这类不需要密码的流程时，
+即使没设置密码也可以正常执行。支持默认值语法 `${VAR:-默认值}`。
 
-运行示例前先设置密码：
+变量名含 `PASS / SECRET / TOKEN / KEY / CREDENTIAL` 的值会自动登记为敏感值；
+命名不规范时可在配置里显式声明：
 
-```bash
-export SAUCEDEMO_PASSWORD=secret_sauce
+```yaml
+secrets: [session, cookie]
+vars:
+  session: ${SESSION_ID}
 ```
 
-## 跑示例流程
+敏感值会在终端日志、报告、DOM 快照中统一替换成 `***`。
+
+设置密码（两种方式）：
 
 ```bash
-# 单条流程
+# 方式一：临时设（当前 shell 会话有效）
+export SAUCEDEMO_PASSWORD=secret_sauce
+
+# 方式二：持久化（推荐，复制 .env.example → .env 后 source）
+cp .env.example .env
+# 编辑 .env 填入真实密码，然后每次运行前：
+source .env
+```
+
+`.env` 已被 `.gitignore` 忽略，不会意外 commit。
+
+## 整体工作流
+
+```
+配置 env YAML  →  录制 / 手写流程 YAML  →  sop run 执行  →  HTML 报告
+```
+
+1. **录**：`sop record` 在浏览器里点一遍，自动生成 `flows/*.yaml`
+2. **改**：定位不准时手工调 YAML 的 `locators:`，或用 `sop locate` 点选元素
+3. **跑**：`sop run` 单条 / 批量 / 并行执行，自动截图、重试、采集失败现场
+4. **看**：运行目录下有 `report.html`，或用 `sop report` 重建
+
+执行前确保敏感值已在环境中（详见下一节"配置密码与环境"）：
+
+```bash
+cp .env.example .env           # 复制模板填入真实密码
+source .env                    # 当前 shell 加载
+```
+
+---
+
+## 执行流程：`sop run`
+
+### 基本命令
+
+```bash
+# 单条
 sop run flows/01_login.yaml --env dev
 
-# 批量执行 flows/ 下所有 YAML，汇总成一份报告
+# 批量 flows/ 下所有 YAML，汇总成一份报告
 sop run flows/ --env dev
 
-# 看到浏览器窗口 + 每步都截图 + 记录 trace
+# 有头 + 每步截图 + trace
 sop run flows/01_login.yaml --env dev --headed --shots every --trace
 
-# 只校验语法、定位描述、脚本/上传文件引用，不启动浏览器
+# 只校验（语法 / 定位 / 脚本文件），不开浏览器
 sop run flows/ --env dev --dry-run
 ```
 
-终端会输出每一步结果，最后给出结论和报告路径：
+终端输出与产物：
 
 ```
 ✔ 01_login 12 步全过 用时 2.4s
 报告: /.../runs/20261123-114904_01_login/report.html
 ```
 
-`flows/` 里的三个示例按文件名顺序执行：
+批量执行时单条 YAML 写错不会中止整批——坏流程在报告里显示为失败并给出错误信息，其余继续执行。
 
-| 流程 | 内容 |
+### 执行管线
+
+```
+load_flow(YAML)  →  校验模板 / 定位 / 脚本文件  →  打开 browser + context
+  → 逐条 step：模板插值 → when 判定 → 执行动作 → 自动截图 → 失败采集
+  → 汇总 result.json  →  渲染 report.html
+```
+
+关键行为：
+
+| 行为 | 说明 |
 | --- | --- |
-| `01_login.yaml` | 登录 → 商品列表 → 断言 → 排序 → 截图 → 提取 → 自定义脚本校验，并保存登录态 |
-| `02_add_to_cart.yaml` | 独立登录 → 加入购物车 → 断言角标 → 截图 |
-| `03_reuse_login.yaml` | 读取 `01` 保存的 `storage_state`，不登录直接进商品页 |
+| 预算与重试 | 整场 `timeout` 为硬预算，每次重试前重算剩余时间；只对超时类错误重试，且仅限声明可重试的动作（`goto`/`wait_for`/`screenshot`/`extract` 默认可重试，其余默认不重试，避免重复提交/上传等副作用；可在步骤显式写 `retry_on_timeout: true` 覆盖） |
+| 定位兜底 | 同一 target 里的策略按 `testid → role/name → within → text → css → xpath` 依次尝试，命中策略记录在报告里 |
+| 失败现场 | 当前视口 + 全页截图、`failure-NN-*.html`（DOM）、`console-NN-*.log`，全页超 1920×6000 自动等比缩小 |
+| 批量容错 | 逐条加载 / 执行，任一流程 YAML 坏或中途报错，其它继续执行并出一份总报告 |
+| 多标签 | `new_tab` 接管后后续步骤跟随新页面；`switch_tab` / `close_tab` 切换，只剩一个标签时 `close_tab` 保护 |
 
-单独运行 `03` 前需要先跑过一次 `01`（或在批量执行时由 `01` 自动满足）。
+### 定位机制
 
-### 命令行参数
+同一个 `target` 里可以同时写多个策略，运行时按固定优先级依次尝试，命中哪个会记录在报告的执行日志里。每个策略都可以叠加 `frame` / `within` 作用域：
+
+```
+frame  →  within  →  testid  →  role + name  →  text  →  css  →  xpath
+```
+
+```yaml
+target:
+  testid: login-button       # 1. get_by_test_id
+  role: button               # 2. get_by_role + 可访问名称
+  name: Login
+  text: Login                # 3. 可见文本
+  css: "#login-button"       # 4. CSS
+  xpath: "//input[@id='login-button']"
+```
+
+- `testid` 对应的 HTML 属性默认是 `data-testid`，可在 env 配置里用 `browser.test_id_attribute` 改成 `data-test` 等。
+- 默认要求定位唯一命中。多个元素匹配直接报"定位歧义"，不会静默点第一个；确实需要取第一个 / 第 N 个时显式声明：
+
+```yaml
+target:
+  text: Delete
+  first: true        # 或 index: 2（从 1 开始）
+```
+
+- `extract` 的 `all: true` 是明确的多元素读取，不受歧义检查影响。
+- `first` / `index` 只作用于最终命中策略内部的多个元素；如果同一目标写了多个兜底策略，仍然按 testid → role → text → css → xpath 的顺序选第一个命中的策略。
+
+**iframe 与容器作用域**：后台页面常用 iframe 或表格行，这时可以先把查找范围切到 frame / 容器内：
+
+```yaml
+target:
+  frame: "#editor-frame"   # 或 {name: editor} / {url: "*editor.html"}
+  within:                  # 先在当前作用域找到这一行，再找行内按钮
+    testid: row
+    index: 2
+  testid: row-delete
+```
+
+- `frame` 支持三种写法：CSS 字符串、`{name: editor}`、`{url: "*editor.html"}`（URL 通配符）。
+- `within` 是父级定位描述，可以继续嵌套，同样受歧义检查约束（父容器多命中时要写 `first` / `index`）。
+- 报告里的"定位命中"会显示完整作用域，例如 `frame(css=#editor-frame) > testid`。
+- CSS/XPath 的括号、引号、`##` 等明显语法错误会在加载和 `--dry-run` 阶段直接报错；运行期才发现的非法选择器按确定性失败处理，不会重试。
+
+录制器挑选定位时与执行兜底顺序一致，但会主动加 `within` 缩小范围（详见"录制流程 → 录制器如何挑选定位"）。
+
+### 命令行参数（完整）
 
 | 参数 | 说明 |
 | --- | --- |
@@ -123,29 +224,101 @@ sop run flows/ --env dev --dry-run
 | `--browser chromium\|firefox\|webkit` | 覆盖流程里的浏览器 |
 | `--timeout <秒>` | 覆盖整场超时预算 |
 | `--stop-on-failure` | 批量时遇到第一个失败流程即停止 |
+| `--embed thumbnail\|full\|none` | 报告图片模式：缩略图（默认）/ 原图 / 只留链接 |
+| `--no-dom` | 失败时不保存 DOM 快照（减小报告体积与 PII 暴露） |
+| `--lang zh-CN\|ja` | 报告语言：中文（默认）/ 日语 |
+| `--data <csv/json/yaml>` | 数据驱动：每行跑一遍流程，用 `{{data.列名}}` 引用 |
+| `--workers <N>` | 并行进程数（仅批量且流程标记 `readonly: true` 时生效） |
+| `--storage-state <文件>` | 启动时加载已有登录态 |
+| `--from-step <N>` | 从第 N 步开始执行，前序步骤标记为 skipped |
 
-## 录制流程（sop record）
-
-不想手写 YAML 时，可以直接在浏览器里操作一遍：
+### 其它子命令
 
 ```bash
-export SAUCEDEMO_PASSWORD=secret_sauce
-sop record https://www.saucedemo.com --env dev \
-  --out flows/04_recorded.yaml --name 录制登录
+# 从 result.json 重建报告（模板改动不用重跑浏览器）
+sop report runs/20261123-114904_01_login
+sop report --latest
+
+# 点选元素，输出可粘贴进 YAML 的 Target
+sop locate https://www.saucedemo.com --env dev
+
+# 清理旧运行目录，只保留最近 N 个
+sop clean --keep 10
 ```
 
-- 打开有头浏览器，正常点击、输入、选择即可。
-- 页面右下角浮层：
-  - `截图 (Alt+S)`：当前位置插入一条 `screenshot`；刚点过异步操作时会提示先等待再截图
-  - `等待出现 (Alt+W)`：一次性模式，下一次点击生成 `wait_for`
-  - `断言文本 (Alt+A)`：一次性模式，下一次点击生成 `assert`；输入框会生成 value 断言
-  - `提取变量 (Alt+X)`：一次性模式，下一次点击把元素文本/输入值存成变量；之后把值粘贴到其他输入框时会写 `{{变量名}}`。不按 Alt+X 时，粘贴到另一个输入框也会自动识别相同值并补一条 `extract`。
-  - `结束录制 (Alt+E)`：保存 YAML 并关闭浏览器
-- 点击后按钮进入 disabled 再恢复的异步操作，录制器会自动补一条 `assert state: enabled`。
-- 结束后自动写出流程、执行一次 load + validate（等同 dry-run），并打印可直接运行的
-  `sop run <文件> --env <环境>` 命令；如果 goto 与 `env.base_url` 不一致，会提示应配置哪个 env 文件。
+---
 
-生成结果示例：
+## 录制流程：`sop record`
+
+### 基本命令
+
+```bash
+# 从头录制一个完整流程
+sop record https://www.saucedemo.com --env dev \
+  --out flows/04_recorded.yaml --name 录制登录
+
+# 只录登录之后的操作（复用已有片段）
+sop record https://www.saucedemo.com/inventory.html --env dev \
+  --include-steps flows/_partials/saucedemo_login.yaml \
+  --page-object saucedemo \
+  --out flows/04_recorded.yaml
+
+# 本地服务
+sop record http://localhost:8080 --env local --out flows/05_recorded.yaml
+```
+
+录制结束后自动执行一次 load + validate（等同 dry-run），并打印可直接运行的 `sop run <文件> --env <环境>`。
+
+### 录制操作
+
+打开有头浏览器后正常点击 / 输入 / 选择，页面右下角浮层提供：
+
+| 按钮 / 快捷键 | 作用 |
+| --- | --- |
+| `截图 (Alt+S)` | 当前位置插入一条 `screenshot` |
+| `等待出现 (Alt+W)` | 一次性模式，下一次点击生成 `wait_for` |
+| `断言文本 (Alt+A)` | 一次性模式，下一次点击生成 `assert`；输入框会生成 value 断言 |
+| `提取变量 (Alt+X)` | 一次性模式，下一次点击把元素文本 / 输入值存成变量；之后粘贴值时会写 `{{变量名}}` |
+| `结束录制 (Alt+E)` | 保存 YAML 并关闭浏览器 |
+
+额外规则：
+
+- 点击后按钮进入 disabled 再恢复的异步操作，录制器会自动补一条 `assert state: enabled`
+- 相同定位会收敛到顶部 `locators:`，后续手工修改只需改一处
+- iframe 内的元素自动带 `frame`（优先用 iframe 的 `name`，没有 name 时用 URL）
+
+### 录制器如何挑选定位
+
+优先级（从上到下依次尝试，命中哪个记录在 YAML 里）：
+
+```
+testid  →  role + name  →  within + role/name  →  text  →  within + text  →  css
+```
+
+挑选策略：
+
+- 多命中时先向上找最近 3 层内带 id / testid / 稳定 `data-*` 的容器，用 `within` 缩小范围，而不是直接掉到 `nth-of-type`
+- 高熵长串（密文、token、base64/hex）和 4 位以上纯数字不当作 text 定位；输出区域优先用稳定 id，如 `#encrypt-output`
+- CSS 兜底优先 id，其次稳定 `data-*`（如 `data-generate`、`data-copy`），最后才拼 `nth-of-type`
+- locator 名用「容器-语义」（如 `encrypt-result-box-button-复制`），不用截断的 CSS 路径
+
+### 敏感输入如何处理
+
+- password 类型或字段名含 `pass / secret / token / key / credential` 的输入才会模板化
+- 录制值正好等于某个 env 变量时，使用该变量（如 `{{env.password}}`）
+- 否则写字段级占位符（如 `decrypt-password` → `{{env.decrypt_password}}`）并提示补齐配置，不会回退成通用 `password`
+- 非敏感字段保持字面量，避免把明文 / 用户名意外绑定到密码
+
+### 暂时录不到的操作
+
+- hover、拖拽、双击、右键、文件上传 / 下载
+- 用 Enter 提交表单（页面会提示改为点击提交按钮）
+- 多标签页、弹窗和浏览器原生对话框
+- 剪贴板内容读取 / 校验
+- 循环和数据驱动；复杂的嵌套容器可以录制后手工调整 `within`
+- 任意异步结果的自动等待（目前只对"按钮 disabled → 恢复"这种模式自动补等待，其余请用 `Alt+W` 标记）
+
+### 生成结果示例
 
 ```yaml
 version: 1
@@ -179,57 +352,6 @@ steps:
 - action: screenshot
   name: 截图 1
 ```
-
-定位优先级为 `testid → role/name → within + role/name → text → within + text → css`：
-
-- 多命中时先向上找最近 3 层内带 id / testid / 稳定 `data-*` 的容器，用 `within` 缩小范围，而不是直接掉到 `nth-of-type`。
-- 高熵长串（密文、token、base64/hex）和 4 位以上纯数字不当作 text 定位；输出区域优先用稳定 id，例如 `#encrypt-output`。
-- CSS 兜底优先 id，其次稳定 `data-*`（如 `data-generate`、`data-copy`），最后才拼 `nth-of-type`。
-- locator 名用“容器-语义”（如 `encrypt-result-box-button-复制`），不再用截断的 CSS 路径。
-
-iframe 内的元素会自动带 `frame`（优先用 iframe 的 `name`，没有 name 时用录制时的 URL）。
-相同定位会收敛到顶部 `locators:`，后续手工修改只需改一处。
-
-本地服务可以直接用仓库里的 `configs/env.local.yaml`：
-
-```bash
-sop record http://localhost:8080 --env local --out flows/05_recorded.yaml
-```
-
-这样 goto 会写成 `{{env.base_url}}`，`sop run flows/05_recorded.yaml --env local` 可直接运行。
-
-复用已有片段与页面对象：
-
-```bash
-# 登录片段已经维护好，只录制登录之后的操作
-sop record https://www.saucedemo.com/inventory.html --env dev \
-  --include-steps flows/_partials/saucedemo_login.yaml \
-  --page-object saucedemo \
-  --out flows/04_recorded.yaml
-```
-
-- `--include-steps` 会写进流程的 `include_steps`，片段里的步骤和 locators 一起加载。
-- `--page-object <module>` 会把命中的定位写成
-  `locators.<CONST>: pages.<module>.<CONST>`，和手写流程共用页面对象。
-- `--storage-state <文件>` 可在录制前加载已有登录态。
-
-敏感输入处理：
-
-- 非敏感字段保持字面量，不再按值反查 env，避免把明文/用户名意外绑定到密码。
-- password 类型或字段名含 `pass / secret / token / key / credential` 的输入才会模板化。
-- 录制值正好等于某个 env 变量时，使用该变量（如 `{{env.password}}`）。
-- 否则写字段级占位符（如 `decrypt-password` → `{{env.decrypt_password}}`）并提示补齐配置，
-  不会回退成通用 `password`。
-- 随机生成的密钥/密文建议用 `Alt+X` 提取成变量，再粘贴到其他输入框；录制器会写 `{{变量名}}`。
-
-暂时录不到的操作：
-
-- hover、拖拽、双击、右键、文件上传/下载
-- 用 Enter 提交表单（页面会提示改为点击提交按钮）
-- 多标签页、弹窗和浏览器原生对话框
-- 剪贴板内容读取/校验（可以点击“复制”，但无法断言剪贴板）
-- 循环和数据驱动；复杂的嵌套容器可以录制后手工调整 `within`
-- 任意异步结果的自动等待（目前只对“按钮 disabled → 恢复”这种模式自动补等待，其余请用 `Alt+W` 标记）
 
 ## 写一条流程
 
@@ -343,28 +465,61 @@ steps:
 | `retry_on_timeout` | 是否允许超时重试；不写则跟随动作的安全声明 |
 | `optional` | 失败不中断流程，报告里标记为警告 |
 | `key` | 标记关键步骤，`--shots key` 时截图 |
+| `when` | 条件执行；不满足时标记为 skipped，不算失败 |
+| `foreach` / `foreach_as` | 对列表变量逐项执行本步（默认变量名 `item`） |
 
-重试只发生在超时类错误（定位等待超时、页面/操作超时）；断言失败和确定性错误不会重试。
-并且只有声明为可安全重试的动作才会重试：`goto`、`wait_for`、`screenshot`、`extract` 默认可重试；
-`click`、`fill`、`select`、`upload`、`download`、`run` 默认不重试，避免重复提交、重复上传等副作用。
-确认某个点击没有副作用时，可以在该步骤显式写 `retry_on_timeout: true`。
+`when` 示例：
 
-整场 `timeout` 是硬预算：每次重试前都会重新计算剩余时间，单步和 `assert` 的多个条件共享同一个 deadline，不会因为重试或多条件断言大幅超出预算。
+```yaml
+- action: click
+  name: 出现优惠弹窗就关闭
+  target: {testid: promo-close}
+  optional: true
+  when:
+    visible: {testid: promo-dialog}     # 也支持 hidden / url_contains
+```
 
-### 动作一览
+```yaml
+- action: assert
+  text: 已登录
+  when: {var: login_ok, truthy: true}   # 变量条件：equals/not_equals/contains/exists
+```
+
+数据驱动：
+
+```bash
+sop run flows/checkout.yaml --data data/users.csv
+```
+
+```yaml
+- action: fill
+  target: {testid: username}
+  value: "{{data.username}}"
+```
+
+每行数据独立产出步骤结果与运行目录；批量报告中用 `流程名 [#1/N]` 区分。
+
+## 动作一览
 
 | action | 主要参数 | 说明 |
 | --- | --- | --- |
-| `goto` | `url`、`wait_until` | 打开页面；`url` 支持 `/path` 拼接 `base_url` |
+| `goto` | `url`、`wait_until`、`expect_status`、`fail_on_http_error` | 打开页面；可断言 HTTP 状态，4xx/5xx 默认黄色警告 |
 | `click` | `target`、`button`、`click_count` | 点击前会显式等待元素可见 |
 | `fill` | `target`、`value`、`clear` | 默认覆盖输入，`clear: false` 为追加输入 |
 | `select` | `target`、`value` 或 `label` | 下拉框选择 |
+| `press` | `value`、`target`（可选） | 按键；有 target 时元素级，否则页面级（Enter/Escape/Control+A 等） |
+| `hover` | `target` | 悬停元素，常用于展示菜单 / 提示 |
+| `check` | `target`、`checked` | 勾选 checkbox / radio；`checked: false` 为取消勾选 |
+| `dialog` | `target`、`decision`、`prompt_text`、`message_contains` | 触发并处理 alert / confirm / prompt；accept / dismiss，可断言消息内容 |
 | `wait_for` | `target`、`state` | `visible / hidden / attached / detached` |
 | `assert` | `target` / `text` / `url_contains`、`state` | 断言失败不重试 |
 | `screenshot` | `name`、`full_page` | 显式截图，始终执行 |
-| `extract` | `target`、`as`、`attr`、`all` | 结果写入模板变量 |
+| `extract` | `target`、`as`、`attr`、`all`、`secret` | 结果写入模板变量；`secret: true` 会脱敏日志与报告 |
 | `upload` | `target`、`files` | 文件路径相对项目根目录 |
 | `download` | `target`、`save_as` | 点击触发下载并保存 |
+| `new_tab` | `target`、`as` | 点击打开新标签并接管；后续步骤跟随新页面，可保存 `{url, title}` 变量 |
+| `switch_tab` | `index` / `url_contains` / `latest` | 切换到已有标签页；三种选法互斥，默认 `latest` |
+| `close_tab` | — | 关闭当前标签并回到剩余最新标签；只剩一个时保护不关闭 |
 | `run` | `file`、`function`、`args` | 自定义 Python 脚本兜底 |
 
 ## 定位描述
@@ -441,21 +596,27 @@ runs/20261123-114904_01_login/
 ├── 01-打开登录页.png
 ├── 02-进入商品列表.png
 ├── 03-商品列表.png
-├── console.log          # 失败时保存控制台错误
-├── failure.html         # 失败时保存 DOM 快照
-├── trace.zip            # --trace 时生成
+├── result.json              # 结构化结果，报告可由它重建
+├── console.log              # 流程级控制台错误汇总
+├── failure-02-进入商品列表.html  # 失败步骤 DOM 快照（按步骤命名，不再互相覆盖）
+├── console-02-进入商品列表.log
+├── trace.zip                # --trace 时生成
 └── report.html
 ```
 
 - `--shots every`：每步成功后截图
 - `--shots key`：只截 `key: true` 的步骤（`screenshot` 动作始终执行）
 - `--shots fail`：只在失败时截图
+- `--embed thumbnail`（默认）报告内嵌 JPEG 缩略图，体积小；`full` 内嵌原图；`none` 只留原图链接
 
-任何失败都会额外保存：当前视口截图、全页截图、`failure.html`、`console.log`。
-报告顶部是汇总（通过/失败步数、耗时、环境），中间是步骤时间线，
-失败步骤的现场证据默认展开；所有图片已内嵌，单个 HTML 文件即可转发。
+任何失败都会额外保存：当前视口截图、全页截图、按步骤命名的 `failure-NN-*.html`、
+`console-NN-*.log`，并给出可展开的完整 traceback。全页截图超过 1920×6000 会等比缩小。
 
-批量执行时，报告在 `runs/<时间戳>_batch/report.html`，每个流程各有子目录。
+报告顶部是汇总与定位策略命中分布；每个流程可折叠（失败默认展开），
+支持「全部 / 失败 / 含警告」筛选。批量历史索引在 `runs/index.html`。
+
+批量执行时，报告在 `runs/<时间戳>_batch/report.html`，每个流程各有子目录；
+`runs/<时间戳>_batch/*/result.json` 可在删除报告后用 `sop report` 重建。
 
 ## 登录态复用
 
@@ -514,7 +675,8 @@ def run(step, ctx):        # 执行逻辑，返回 None
 ## 已知边界
 
 - 录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot`；更复杂的操作仍需手写流程或 `run` 脚本
-- 批量执行是串行；暂不支持并行
-- 页面返回 4xx 不会被 `goto` 直接判失败（部分 SPA 深链接会返回 404），
-  页面是否正确请用 `assert` 明确表达
+- 批量默认串行并复用 browser；`--workers N` 只并行标记了 `readonly: true` 且无 `requires` /
+  `save_storage_state` 的流程，有副作用的流程始终串行
+- `goto` 默认对 4xx/5xx 只给黄色警告；需要严格校验时写 `expect_status: 200`
+  或 `fail_on_http_error: true`
 - 定位兜底只在超时预算内轮询，动态加载很慢的页面请调大 `default_step_timeout`

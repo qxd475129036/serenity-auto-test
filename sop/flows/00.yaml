@@ -1,0 +1,75 @@
+version: 1
+name: 录制登录
+description: 由 sop record 录制
+env: dev
+locators:
+  username:
+    testid: username
+  password:
+    testid: password
+  login-button:
+    testid: login-button
+  add-to-cart-sauce-labs-backpack:
+    testid: add-to-cart-sauce-labs-backpack
+  shopping-cart-link:
+    testid: shopping-cart-link
+  checkout:
+    testid: checkout
+  continue:
+    testid: continue
+  cancel:
+    testid: cancel
+  continue-shopping:
+    testid: continue-shopping
+  button-Open-Menu:
+    role: button
+    name: Open Menu
+    exact: true
+steps:
+- action: goto
+  name: 打开页面
+  url: '{{env.base_url}}'
+- action: fill
+  name: 输入 username
+  target: username
+  value: standard_user
+- action: fill
+  name: 输入 password
+  target: password
+  value: '{{env.password}}'
+- action: screenshot
+  name: 截图 1
+- action: click
+  name: 点击 login-button
+  target: login-button
+- action: click
+  name: 点击 add-to-cart-sauce-labs-backpack
+  target: add-to-cart-sauce-labs-backpack
+- action: screenshot
+  name: 截图 2
+- action: click
+  name: 点击 shopping-cart-link
+  target: shopping-cart-link
+- action: screenshot
+  name: 截图 3
+- action: click
+  name: 点击 checkout
+  target: checkout
+- action: screenshot
+  name: 截图 4
+- action: click
+  name: 点击 continue
+  target: continue
+- action: screenshot
+  name: 截图 5
+- action: click
+  name: 点击 cancel
+  target: cancel
+- action: click
+  name: 点击 continue-shopping
+  target: continue-shopping
+- action: click
+  name: 点击 Open Menu
+  target: button-Open-Menu
+- action: screenshot
+  name: 截图 6

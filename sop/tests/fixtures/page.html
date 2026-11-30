@@ -35,5 +35,44 @@
   </div>
 
   <iframe id="editor-frame" name="editor" src="frame.html" title="Editor"></iframe>
+
+  <input data-test="press-input" id="press-input" value="">
+  <span id="press-log"></span>
+  <span id="page-key-log"></span>
+
+  <button data-test="hover-target" id="hover-target">Hover Me</button>
+  <span id="hover-log">not-hovered</span>
+
+  <label><input type="checkbox" data-test="agree" id="agree"> Agree</label>
+
+  <button data-test="alert" id="alert-btn">Alert</button>
+  <button data-test="confirm" id="confirm-btn">Confirm</button>
+  <span id="confirm-result">pending</span>
+  <button data-test="prompt" id="prompt-btn">Prompt</button>
+  <span id="prompt-result">pending</span>
+
+  <a data-test="open-tab" id="open-tab" href="tab.html" target="_blank">Open Tab</a>
+
+  <script>
+    document.getElementById('press-input').addEventListener('keydown', function (e) {
+      document.getElementById('press-log').textContent = 'key:' + e.key;
+    });
+    document.addEventListener('keydown', function (e) {
+      if (e.target === document.getElementById('press-input')) return;
+      document.getElementById('page-key-log').textContent = 'key:' + e.key;
+    });
+    document.getElementById('hover-target').addEventListener('mouseover', function () {
+      document.getElementById('hover-log').textContent = 'hovered';
+    });
+    document.getElementById('alert-btn').addEventListener('click', function () { alert('hello alert'); });
+    document.getElementById('confirm-btn').addEventListener('click', function () {
+      var ok = window.confirm('please confirm delete');
+      document.getElementById('confirm-result').textContent = ok ? 'accepted' : 'dismissed';
+    });
+    document.getElementById('prompt-btn').addEventListener('click', function () {
+      var value = window.prompt('enter your name', '');
+      document.getElementById('prompt-result').textContent = value === null ? 'cancelled' : 'name:' + value;
+    });
+  </script>
 </body>
 </html>

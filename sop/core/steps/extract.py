@@ -22,6 +22,8 @@ class Params(BaseModel):
     attr: Literal["inner_text", "text", "html", "value", "attribute"] = "inner_text"
     attribute: str | None = None
     all: bool = False
+    # 标记为敏感值后，该变量会登记到脱敏器，后续日志/报告统一显示 ***
+    secret: bool = False
 
     @model_validator(mode="after")
     def _check(self) -> "Params":
@@ -63,6 +65,13 @@ def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     except Exception as exc:
         raise StepFailure(f"提取失败: {exc}") from exc
 
+    if params.secret:
+        for item in value if isinstance(value, list) else [value]:
+            ctx.redactor.add(str(item))
+
     ctx.set_var(params.as_, value)
-    preview = f"{len(value)} 项" if params.all else short(value)
+    if params.secret:
+        preview = f"{len(value)} 项（已脱敏）" if params.all else "***"
+    else:
+        preview = f"{len(value)} 项" if params.all else short(value)
     ctx.log(f"变量 {params.as_} = {preview}")

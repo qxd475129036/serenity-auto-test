@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ _t["index.title"] }}</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --card: #ffffff;
+    --text: #1f2328;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --green: #15803d;
+    --green-bg: #ecfdf3;
+    --red: #b42318;
+    --red-bg: #fef3f2;
+    --blue: #1d4ed8;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .page { max-width: 1080px; margin: 0 auto; padding: 36px 20px 64px; }
+  .eyebrow {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--muted);
+  }
+  h1 { font-size: 24px; margin: 6px 0 4px; font-weight: 650; }
+  .meta { color: var(--muted); font-size: 12px; margin-bottom: 20px; }
+  table {
+    width: 100%; border-collapse: collapse; background: var(--card);
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden; font-size: 13px;
+  }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 500; background: #fafbfc; }
+  tr:last-child td { border-bottom: 0; }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .pill { display: inline-block; font-size: 11px; padding: 1px 9px; border-radius: 999px; font-weight: 600; }
+  .pill.ok { color: var(--green); background: var(--green-bg); }
+  .pill.bad { color: var(--red); background: var(--red-bg); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 40px; }
+  footer { color: var(--muted); font-size: 11px; text-align: center; margin-top: 28px; }
+</style>
+</head>
+<body>
+<div class="page">
+  <div class="eyebrow">{{ _t["index.brand"] }}</div>
+  <h1>{{ _t["index.title"] }}</h1>
+  <div class="meta">{{ _t["index.generated"].format(time=generated_at, v=tool_version, n=entries|length) }}</div>
+
+  {% if entries %}
+  <table>
+    <thead>
+      <tr><th>{{ _t["index.th_name"] }}</th><th>{{ _t["index.th_result"] }}</th><th>{{ _t["index.th_flows"] }}</th><th>{{ _t["index.th_steps"] }}</th><th>{{ _t["index.th_duration"] }}</th><th>{{ _t["index.th_started"] }}</th></tr>
+    </thead>
+    <tbody>
+      {% for entry in entries %}
+      <tr>
+        <td><a href="{{ entry.link }}">{{ entry.name }}</a></td>
+        <td><span class="pill {{ entry.status }}">{{ entry.status_text }}</span></td>
+        <td>{{ entry.flows_passed }} / {{ entry.flows }}</td>
+        <td>{{ entry.steps_passed }} / {{ entry.steps }}{% if entry.steps_failed %}{{ _t["index.failed_marker"].format(count=entry.steps_failed) }}{% endif %}</td>
+        <td>{{ entry.duration_text }}</td>
+        <td class="mono">{{ entry.started_text }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty">{{ _t["index.empty_before"] }}<span class="mono">sop run</span>{{ _t["index.empty_after"] }}</div>
+  {% endif %}
+
+  <footer>{{ _t["footer_short"].format(v=tool_version) }}</footer>
+</div>
+</body>
+</html>

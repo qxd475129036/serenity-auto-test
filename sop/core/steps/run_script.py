@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -66,11 +67,12 @@ def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
         if not callable(func):
             raise StepFailure(f"脚本 {path} 中不存在可调用函数 {params.function}()")
         result = func(ctx, **params.args)
-    except (StepFailure,):
+    except StepFailure:
         raise
     except Exception as exc:
         raise StepFailure(
-            f"自定义脚本执行失败: {type(exc).__name__}: {exc}"
+            f"自定义脚本执行失败: {type(exc).__name__}: {exc}",
+            detail=traceback.format_exc(),
         ) from exc
 
     suffix = "" if result is None else f"，返回 {type(result).__name__}"

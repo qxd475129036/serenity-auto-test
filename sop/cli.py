@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -12,13 +15,22 @@ from playwright.sync_api import Error as PlaywrightError
 from core import __version__
 from core.config import EnvConfig, load_env_config
 from core.console import Console
-from core.engine import FlowRunner, RunOptions
+from core.data import load_data
+from core.engine import BrowserSession, FlowRunner, RunOptions
 from core.errors import ConfigError, FlowError, SopError
 from core.evidence import make_run_dir
+from core.locate import LocateOptions, locate, target_yaml
 from core.models import Flow, load_flow, validate_flow
 from core.recorder import RecordOptions, Recorder, default_output
-from core.report import write_report
+from core.report import EMBED_MODES, LANGS, report_title, write_index, write_report
 from core.redact import slugify
+from core.result import (
+    FlowResult,
+    load_result,
+    load_results,
+    make_failed_result,
+    write_result,
+)
 
 
 def _find_project_root(target: Path) -> Path:
@@ -95,18 +107,37 @@ def _uses_env(step) -> bool:  # type: ignore[no-untyped-def]
 
 
 def _print_step_plan(flow: Flow, console: Console) -> None:
-    console.line(f"  流程 {flow.name} — {len(flow.steps)} 步，预算 {flow.timeout:.0f}s，重试 {flow.retries} 次")
+    console.line(
+        f"  流程 {flow.name} — {len(flow.steps)} 步，预算 {flow.timeout:.0f}s，"
+        f"重试 {flow.retries} 次"
+        + ("，只读（可并行）" if flow.readonly else "")
+    )
     for index, step in enumerate(flow.steps, start=1):
         marker = " [key]" if step.key else ""
         optional = " [optional]" if step.optional else ""
-        console.line(f"    {index:>2}. {step.action:<10} {step.title}{marker}{optional}")
+        when = " [when]" if step.when is not None else ""
+        foreach = " [foreach]" if step.foreach is not None else ""
+        console.line(
+            f"    {index:>2}. {step.action:<10} {step.title}{marker}{optional}{when}{foreach}"
+        )
 
 
-def _dry_run(paths: list[Path], args: argparse.Namespace, project_root: Path, console: Console) -> int:
+def _dry_run(
+    paths: list[Path], args: argparse.Namespace, project_root: Path, console: Console
+) -> int:
     env_loader = EnvLoader(project_root, console)
     errors = 0
     total_steps = 0
+    data_rows: list[dict[str, Any]] | None = None
+    if args.data:
+        data_rows = load_data(Path(args.data))
+        if not data_rows:
+            console.error(f"数据文件没有数据行: {args.data}")
+            return 2
+
     console.header(f"sop dry-run · 共 {len(paths)} 个流程文件 · 只校验，不启动浏览器")
+    if data_rows is not None:
+        console.line(f"数据驱动：{args.data}，共 {len(data_rows)} 行")
     console.line()
 
     for path in paths:
@@ -160,14 +191,18 @@ def _dry_run(paths: list[Path], args: argparse.Namespace, project_root: Path, co
     return 0
 
 
-def _conclusion(result, console: Console) -> str:  # type: ignore[no-untyped-def]
+def _conclusion(result: FlowResult, console: Console) -> str:
     stats = result.stats
     duration = f"{result.duration:.1f}s"
     if result.ok:
         text = f"✔ {result.name} {stats['passed']} 步全过 用时 {duration}"
         if stats["warn"]:
             text += f"（{stats['warn']} 步警告）"
+        if stats["skipped"]:
+            text += f"，跳过 {stats['skipped']} 步"
         return console.green(text)
+    if not result.steps:
+        return console.red(f"✘ {result.name} 执行失败：{result.error or '未知错误'} 用时 {duration}")
     reason = result.error or "存在失败步骤"
     failed_step = next((s for s in result.steps if s.status == "failed"), None)
     position = f"第 {failed_step.index} 步「{failed_step.name}」" if failed_step else reason
@@ -215,29 +250,268 @@ def _order_by_requires(
     return ordered
 
 
-def _run(paths: list[Path], batch: bool, args: argparse.Namespace, project_root: Path, console: Console) -> int:
-    entries: list[tuple[Path, Flow]] = []
-    for path in paths:
-        entries.append((path, load_flow(path, project_root)))
-    entries = _order_by_requires(entries, console)
-    flows = [flow for _, flow in entries]
-    paths = [path for path, _ in entries]
+class _SessionPool:
+    """串行批量执行时按 (浏览器, 模式, testid 属性) 复用 browser。"""
 
+    def __init__(self, options: RunOptions) -> None:
+        self.options = options
+        self._sessions: dict[tuple[Any, ...], BrowserSession] = {}
+
+    def get(self, flow: Flow, env: EnvConfig) -> BrowserSession:
+        browser = self.options.browser or flow.browser
+        key = (
+            browser,
+            self.options.headed,
+            env.browser.slow_mo,
+            env.browser.test_id_attribute,
+        )
+        session = self._sessions.get(key)
+        if session is None:
+            session = BrowserSession(
+                browser,
+                headless=not self.options.headed,
+                slow_mo=env.browser.slow_mo,
+                test_id_attribute=env.browser.test_id_attribute,
+            )
+            self._sessions[key] = session
+        return session
+
+    def close(self) -> None:
+        for session in self._sessions.values():
+            session.close()
+        self._sessions.clear()
+
+
+def _first_free_dir(path: Path) -> Path:
+    if not path.exists():
+        return path
+    index = 2
+    while True:
+        candidate = path.with_name(f"{path.name}-{index}")
+        if not candidate.exists():
+            return candidate
+        index += 1
+
+
+def _parallel_worker(payload: dict[str, Any]) -> str:
+    """进程池 worker：独立加载流程 / 环境并执行，结果写入 result.json。"""
+    project_root = Path(payload["project_root"])
+    run_dir = Path(payload["run_dir"])
+    env_name = payload["env_name"]
+    console = Console()
+    options = RunOptions(**payload["options"])
+    try:
+        flow = load_flow(Path(payload["flow_path"]), project_root)
+        env_path = project_root / "configs" / f"env.{env_name}.yaml"
+        env = (
+            load_env_config(env_path, env_name=env_name)
+            if env_path.exists()
+            else EnvConfig(name=env_name)
+        )
+        runner = FlowRunner(project_root, env, options, console)
+        runner.run(
+            flow,
+            run_dir,
+            data=payload.get("data"),
+            data_index=payload.get("data_index"),
+            data_total=payload.get("data_total"),
+        )
+    except Exception as exc:  # noqa: BLE001 - 单条失败不能拖垮整个进程池
+        run_dir.mkdir(parents=True, exist_ok=True)
+        result = make_failed_result(
+            payload.get("name") or Path(payload["flow_path"]).stem,
+            f"{type(exc).__name__}: {exc}",
+            run_dir,
+            env=env_name,
+        )
+        write_result(result)
+    return str(run_dir)
+
+
+def _build_plan(
+    paths: list[Path],
+    batch: bool,
+    args: argparse.Namespace,
+    project_root: Path,
+    console: Console,
+    rows: list[dict[str, Any] | None],
+    batch_dir: Path | None,
+    runs_dir: Path,
+) -> list[dict[str, Any]]:
+    loaded: list[tuple[Path, Flow]] = []
+    failures: list[tuple[Path, str]] = []
+    for path in paths:
+        try:
+            loaded.append((path, load_flow(path, project_root)))
+        except (FlowError, ConfigError) as exc:
+            failures.append((path, str(exc)))
+
+    if len(loaded) > 1:
+        try:
+            loaded = _order_by_requires(loaded, console)
+        except FlowError as exc:
+            console.warn(f"流程排序失败，按文件名顺序执行: {exc}")
+
+    plan: list[dict[str, Any]] = []
+    has_data = bool(args.data)
+    for index, (path, flow) in enumerate(loaded, start=1):
+        env_name = _flow_env_name(flow, args.env)
+        data_dir: Path | None = None
+        if batch and batch_dir is not None:
+            flow_base = _first_free_dir(batch_dir / f"{index:02d}_{slugify(flow.name)}")
+        elif has_data:
+            data_dir = _first_free_dir(runs_dir / f"{_stamp()}_{slugify(flow.name)}-data")
+            flow_base = data_dir
+        else:
+            flow_base = _first_free_dir(runs_dir / f"{_stamp()}_{slugify(flow.name)}")
+
+        for row_index, row in enumerate(rows, start=1):
+            if has_data:
+                flow_base.mkdir(parents=True, exist_ok=True)
+                run_dir = flow_base / f"row-{row_index:02d}"
+            else:
+                run_dir = flow_base
+            plan.append(
+                {
+                    "kind": "run",
+                    "path": path,
+                    "flow": flow,
+                    "env_name": env_name,
+                    "run_dir": run_dir,
+                    "data": row,
+                    "data_index": row_index if has_data else None,
+                    "data_total": len(rows) if has_data else None,
+                    "data_dir": data_dir,
+                    "report_dir": batch_dir or data_dir,
+                }
+            )
+
+    for index, (path, error) in enumerate(failures, start=len(plan) + 1):
+        if batch and batch_dir is not None:
+            run_dir = _first_free_dir(
+                batch_dir / f"{index:02d}_{slugify(path.stem)}-load-error"
+            )
+        else:
+            run_dir = _first_free_dir(runs_dir / f"{_stamp()}_{slugify(path.stem)}-load-error")
+        plan.append(
+            {
+                "kind": "error",
+                "path": path,
+                "error": error,
+                "name": path.stem,
+                "run_dir": run_dir,
+                "data_dir": None,
+                "report_dir": batch_dir,
+            }
+        )
+    return plan
+
+
+def _stamp() -> str:
+    import time
+
+    return time.strftime("%Y%m%d-%H%M%S")
+
+
+def _run_error_item(
+    item: dict[str, Any], args: argparse.Namespace
+) -> FlowResult:
+    run_dir: Path = item["run_dir"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    result = make_failed_result(
+        item["name"],
+        item["error"],
+        run_dir,
+        browser=args.browser or "chromium",
+    )
+    write_result(result)
+    return result
+
+
+def _run_serial_item(
+    item: dict[str, Any],
+    env_loader: EnvLoader,
+    options: RunOptions,
+    pool: _SessionPool,
+    project_root: Path,
+    console: Console,
+) -> FlowResult:
+    flow: Flow = item["flow"]
+    run_dir: Path = item["run_dir"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    env_name = item["env_name"]
+    console.header(
+        f"▶ {flow.name}"
+        + (f"（{flow.description}）" if flow.description else "")
+        + f"  · {options.browser or flow.browser} · {len(flow.steps)} 步"
+    )
+    try:
+        env = env_loader.get(env_name)
+        session = pool.get(flow, env)
+        runner = FlowRunner(project_root, env, options, console, session=session)
+        result = runner.run(
+            flow,
+            run_dir,
+            data=item["data"],
+            data_index=item["data_index"],
+            data_total=item["data_total"],
+        )
+    except ConfigError as exc:
+        result = make_failed_result(
+            flow.name, str(exc), run_dir, env=env_name, browser=options.browser or flow.browser
+        )
+        write_result(result)
+    except SopError as exc:
+        result = make_failed_result(
+            flow.name, str(exc), run_dir, env=env_name, browser=options.browser or flow.browser
+        )
+        write_result(result)
+    console.line()
+    return result
+
+
+def _is_parallel_ready(item: dict[str, Any]) -> bool:
+    if item["kind"] != "run":
+        return False
+    flow: Flow = item["flow"]
+    return (
+        flow.readonly
+        and not flow.requires
+        and not flow.save_storage_state
+    )
+
+
+def _run(
+    paths: list[Path],
+    batch: bool,
+    args: argparse.Namespace,
+    project_root: Path,
+    console: Console,
+) -> int:
     env_loader = EnvLoader(project_root, console)
     runs_dir = project_root / "runs"
     runs_dir.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any] | None] = [None]
+    if args.data:
+        rows = list(load_data(Path(args.data)))
+        if not rows:
+            raise FlowError(f"数据文件没有数据行: {args.data}")
 
     batch_dir: Path | None = None
     if batch:
         batch_dir = make_run_dir(runs_dir, "batch")
         console.header(
-            f"sop batch · {len(flows)} 个流程 · env={args.env or '按流程'} · shots={args.shots}"
+            f"sop batch · {len(paths)} 个流程 · env={args.env or '按流程'} · shots={args.shots}"
             f" · {'headed' if args.headed else 'headless'}{' · trace' if args.trace else ''}"
+            + (f" · data={args.data}({len(rows)} 行)" if args.data else "")
         )
     else:
+        env_hint = args.env or "按流程"
         console.header(
-            f"sop run · env={args.env or flows[0].env or 'dev'} · shots={args.shots}"
+            f"sop run · env={env_hint} · shots={args.shots}"
             f" · {'headed' if args.headed else 'headless'}{' · trace' if args.trace else ''}"
+            + (f" · data={args.data}({len(rows)} 行)" if args.data else "")
         )
     console.line()
 
@@ -247,46 +521,102 @@ def _run(paths: list[Path], batch: bool, args: argparse.Namespace, project_root:
         trace=args.trace,
         browser=args.browser,
         timeout=args.timeout,
+        capture_dom=not args.no_dom,
     )
-    results = []
+    workers = max(1, int(args.workers or 1))
+    if args.stop_on_failure:
+        workers = 1
 
-    for index, (path, flow) in enumerate(zip(paths, flows), start=1):
-        env_name = _flow_env_name(flow, args.env)
-        env_config = env_loader.get(env_name)
+    plan = _build_plan(
+        paths, batch, args, project_root, console, rows, batch_dir, runs_dir
+    )
+    slots: list[FlowResult | None] = [None] * len(plan)
+    pool = _SessionPool(options)
 
-        if batch_dir is not None:
-            run_dir = batch_dir / slugify(flow.name)
-            if run_dir.exists():
-                run_dir = batch_dir / f"{index:02d}_{slugify(flow.name)}"
-            run_dir.mkdir(parents=True, exist_ok=False)
-        else:
-            run_dir = make_run_dir(runs_dir, flow.name)
+    try:
+        parallel_indexes = [
+            index
+            for index, item in enumerate(plan)
+            if workers > 1 and _is_parallel_ready(item)
+        ]
+        if parallel_indexes:
+            console.line(
+                f"并行执行 {len(parallel_indexes)} 条只读流程（workers={workers}）"
+            )
+            payloads = []
+            for index in parallel_indexes:
+                item = plan[index]
+                payloads.append(
+                    {
+                        "project_root": str(project_root),
+                        "flow_path": str(item["path"]),
+                        "run_dir": str(item["run_dir"]),
+                        "env_name": item["env_name"],
+                        "options": asdict(options),
+                        "data": item["data"],
+                        "data_index": item["data_index"],
+                        "data_total": item["data_total"],
+                        "name": item["flow"].name,
+                    }
+                )
+            with ProcessPoolExecutor(max_workers=workers) as executor:
+                futures = [
+                    (index, executor.submit(_parallel_worker, payload))
+                    for index, payload in zip(parallel_indexes, payloads)
+                ]
+                for index, future in futures:
+                    item = plan[index]
+                    try:
+                        run_dir = Path(future.result())
+                        slots[index] = load_result(run_dir / "result.json")
+                    except Exception as exc:  # noqa: BLE001 - 并行隔离
+                        item["kind"] = "error"
+                        item["error"] = f"并行执行失败: {exc}"
+                        item["name"] = item["flow"].name
+                        slots[index] = _run_error_item(item, args)
 
-        console.header(
-            f"▶ {flow.name}"
-            + (f"（{flow.description}）" if flow.description else "")
-            + f"  · {flow.browser if not args.browser else args.browser} · {len(flow.steps)} 步"
-        )
-        runner = FlowRunner(project_root, env_config, options, console)
-        result = runner.run(flow, run_dir)
-        results.append(result)
-        console.line()
+        for index, item in enumerate(plan):
+            if slots[index] is not None:
+                continue
+            if item["kind"] == "error":
+                slots[index] = _run_error_item(item, args)
+                continue
+            slots[index] = _run_serial_item(
+                item, env_loader, options, pool, project_root, console
+            )
+            if slots[index] is not None and not slots[index].ok and args.stop_on_failure:
+                console.warn("--stop-on-failure：后续流程不再执行")
+                break
+    finally:
+        pool.close()
 
-        if not result.ok and args.stop_on_failure:
-            break
+    results = [result for result in slots if result is not None]
+    if not results:
+        console.error("没有任何流程执行")
+        return 2
 
-    report_dir = batch_dir if batch_dir is not None else results[0].run_dir
+    report_dir = batch_dir or results[0].run_dir
+    if not batch:
+        data_dirs = [item.get("data_dir") for item in plan if item.get("data_dir")]
+        if data_dirs:
+            report_dir = data_dirs[0]
     report_path = write_report(
         results,
         report_dir / "report.html",
         project_root,
-        title="sop 批量执行报告" if batch else f"sop · {results[0].name}",
+        title=report_title(
+            args.lang,
+            None if (batch or len(results) > 1) else results[0].name,
+        ),
+        embed=args.embed,
+        lang=args.lang,
     )
+    write_index(runs_dir, project_root, lang=args.lang)
 
     console.header("执行结论")
     for result in results:
         console.line(_conclusion(result, console))
-    if batch:
+    if batch or len(results) > 1:
         steps_passed = sum(r.stats["passed"] for r in results)
         steps_total = sum(r.stats["total"] for r in results)
         total_duration = sum(r.duration for r in results)
@@ -298,8 +628,98 @@ def _run(paths: list[Path], batch: bool, args: argparse.Namespace, project_root:
         console.line((console.green if flows_passed == len(results) else console.red)(summary))
     console.line()
     console.line(f"报告: {report_path}")
+    console.line(f"历史: {runs_dir / 'index.html'}")
 
     return 0 if all(result.ok for result in results) else 1
+
+
+def _latest_run(project_root: Path) -> Path:
+    runs_dir = project_root / "runs"
+    if not runs_dir.is_dir():
+        raise FlowError(f"没有运行目录: {runs_dir}")
+    candidates = sorted(
+        (path for path in runs_dir.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    for candidate in candidates:
+        if (candidate / "result.json").exists():
+            return candidate
+        if any((child / "result.json").exists() for child in candidate.iterdir() if child.is_dir()):
+            return candidate
+    raise FlowError(f"没有找到 result.json: {runs_dir}")
+
+
+def _report(args: argparse.Namespace, console: Console) -> int:
+    project_root = _find_project_root(Path.cwd())
+    if args.latest:
+        target = _latest_run(project_root)
+    elif args.path:
+        target = Path(args.path)
+    else:
+        console.error("sop report 需要 <run_dir> 或 --latest")
+        return 2
+
+    results = load_results(target)
+    if not results:
+        console.error(f"没有可重建的结果: {target}")
+        return 2
+    report_dir = target if target.is_dir() else target.parent
+    report_path = write_report(
+        results,
+        report_dir / "report.html",
+        project_root,
+        title=report_title(
+            args.lang, None if len(results) > 1 else results[0].name
+        ),
+        embed=args.embed,
+        lang=args.lang,
+    )
+    write_index(project_root / "runs", project_root, lang=args.lang)
+    console.line(f"已重建 {len(results)} 条流程结果")
+    console.line(f"报告: {report_path}")
+    return 0 if all(result.ok for result in results) else 1
+
+
+def _locate(args: argparse.Namespace, console: Console) -> int:
+    project_root = _find_project_root(Path.cwd())
+    env_loader = EnvLoader(project_root, console)
+    env = env_loader.get(args.env)
+    options = LocateOptions(
+        url=args.url,
+        browser=args.browser or "chromium",
+        storage_state=args.storage_state,
+        headless=args.headless,
+    )
+    try:
+        target = locate(options, project_root, env, console)
+    except PlaywrightError as exc:
+        console.error(f"定位失败: {exc}")
+        return 2
+    console.line()
+    console.line("可粘贴进流程 YAML 的定位：")
+    console.line(target_yaml(target))
+    return 0
+
+
+def _clean(args: argparse.Namespace, console: Console) -> int:
+    project_root = _find_project_root(Path.cwd())
+    runs_dir = project_root / "runs"
+    if not runs_dir.is_dir():
+        console.line("没有 runs 目录，无需清理")
+        return 0
+    keep = max(int(args.keep), 0)
+    dirs = sorted(
+        (path for path in runs_dir.iterdir() if path.is_dir()),
+        key=lambda path: path.name,
+        reverse=True,
+    )
+    removed = dirs[keep:]
+    for path in removed:
+        shutil.rmtree(path, ignore_errors=True)
+    write_index(runs_dir, project_root, lang=args.lang)
+    console.line(f"已清理 {len(removed)} 个运行目录，保留最近 {keep} 个")
+    return 0
 
 
 def _record(args: argparse.Namespace, console: Console) -> int:
@@ -378,6 +798,33 @@ def build_parser() -> argparse.ArgumentParser:
         help="截图策略：every 每步 / key 关键步骤 / fail 仅失败（默认 key）",
     )
     run_parser.add_argument(
+        "--embed",
+        choices=list(EMBED_MODES),
+        default="thumbnail",
+        help="报告图片：thumbnail 缩略图（默认）/ full 原图 / none 只留链接",
+    )
+    run_parser.add_argument(
+        "--lang",
+        choices=list(LANGS),
+        default="zh-CN",
+        help="报告语言：zh-CN 中文（默认）/ ja 日语",
+    )
+    run_parser.add_argument(
+        "--no-dom", action="store_true", help="失败时不保存 DOM 快照"
+    )
+    run_parser.add_argument(
+        "--data",
+        metavar="PATH",
+        help="数据驱动：CSV/JSON/YAML，每行跑一遍流程，用 {{data.列名}} 引用",
+    )
+    run_parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help="并行进程数（仅批量且流程标记 readonly: true 时生效）",
+    )
+    run_parser.add_argument(
         "--dry-run",
         action="store_true",
         help="只校验流程语法、定位描述与文件引用，不启动浏览器",
@@ -386,13 +833,52 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--browser", choices=["chromium", "firefox", "webkit"], help="覆盖流程里的浏览器"
     )
-    run_parser.add_argument(
-        "--timeout", type=float, help="覆盖整场超时预算（秒）"
-    )
+    run_parser.add_argument("--timeout", type=float, help="覆盖整场超时预算（秒）")
     run_parser.add_argument(
         "--stop-on-failure",
         action="store_true",
         help="批量执行时遇到第一个失败流程就停止",
+    )
+
+    report_parser = subparsers.add_parser(
+        "report", help="从 result.json 重建报告"
+    )
+    report_parser.add_argument("path", nargs="?", help="运行目录或 result.json")
+    report_parser.add_argument(
+        "--latest", action="store_true", help="重建最近一次运行"
+    )
+    report_parser.add_argument(
+        "--embed", choices=list(EMBED_MODES), default="thumbnail", help="报告图片模式"
+    )
+    report_parser.add_argument(
+        "--lang",
+        choices=list(LANGS),
+        default="zh-CN",
+        help="报告语言：zh-CN 中文（默认）/ ja 日语",
+    )
+
+    locate_parser = subparsers.add_parser(
+        "locate", help="点选页面元素，输出可粘贴进 YAML 的 Target"
+    )
+    locate_parser.add_argument("url", help="页面地址（完整 URL）")
+    locate_parser.add_argument("--env", default="dev", help="环境名，默认 dev")
+    locate_parser.add_argument(
+        "--browser", choices=["chromium", "firefox", "webkit"], help="浏览器"
+    )
+    locate_parser.add_argument("--storage-state", help="加载登录态文件")
+    locate_parser.add_argument(
+        "--headless", action="store_true", help="无头模式（自动化测试用）"
+    )
+
+    clean_parser = subparsers.add_parser("clean", help="清理旧的运行目录")
+    clean_parser.add_argument(
+        "--keep", type=int, default=10, metavar="N", help="保留最近 N 个运行目录（默认 10）"
+    )
+    clean_parser.add_argument(
+        "--lang",
+        choices=list(LANGS),
+        default="zh-CN",
+        help="重建索引时的语言：zh-CN 中文（默认）/ ja 日语",
     )
     return parser
 
@@ -405,6 +891,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "record":
             return _record(args, console)
+        if args.command == "report":
+            return _report(args, console)
+        if args.command == "locate":
+            return _locate(args, console)
+        if args.command == "clean":
+            return _clean(args, console)
         target = Path(args.target)
         paths, batch = _collect_flows(target)
         project_root = _find_project_root(target)

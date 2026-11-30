@@ -25,16 +25,32 @@ class TemplateContext:
         self.data: dict[str, Any] = data or {}
         self.data.setdefault("env", {})
         self.data.setdefault("vars", {})
+        self.data.setdefault("data", {})
 
     def set_var(self, name: str, value: Any) -> None:
         self.data["vars"][name] = value
         self.data[name] = value
 
+    def unset_var(self, name: str) -> None:
+        self.data["vars"].pop(name, None)
+        self.data.pop(name, None)
+
+    def lookup(self, path: str) -> Any:
+        """按路径取值；不存在时抛 TemplateError。"""
+        return self._lookup_path(path)
+
+    def has(self, path: str) -> bool:
+        try:
+            self._lookup_path(path)
+        except TemplateError:
+            return False
+        return True
+
     def _lookup_path(self, path: str) -> Any:
         parts = path.split(".")
         root = parts[0]
 
-        if root in ("env", "vars"):
+        if root in ("env", "vars", "data"):
             node: Any = self.data[root]
             rest = parts[1:]
         elif path in self.data:

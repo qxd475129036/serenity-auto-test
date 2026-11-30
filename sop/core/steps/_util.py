@@ -29,6 +29,7 @@ def resolve_or_timeout(
         raise StepTimeout(str(exc)) from exc
     except LocatorInvalid as exc:
         raise StepFailure(str(exc)) from exc
+    ctx.record_locator(resolved.strategy, target)
     ctx.log(f"定位命中: {resolved.strategy}（{target.describe()}）")
     return resolved
 

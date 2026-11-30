@@ -22,7 +22,7 @@ from playwright.sync_api import Page, sync_playwright
 
 from .config import EnvConfig
 from .console import Console
-from .errors import FlowError
+from .errors import ConfigError, FlowError
 from .locator import ARIA_ROLES, FrameSpec, Target
 from .models import load_flow, load_page_module, validate_flow
 from .redact import slugify
@@ -431,7 +431,12 @@ class ValuePolicy:
         self.env = env
         self.warn = warn
         self._reverse: dict[str, str] = {}
-        for key, value in env.vars.items():
+        try:
+            values = env.resolved_vars()
+        except ConfigError:
+            # 录制密码等变量可能尚未设置；不影响生成 {{env.xxx}} 占位
+            values = {}
+        for key, value in values.items():
             if isinstance(value, (str, int, float)):
                 text = str(value)
                 if len(text) >= 2 and text not in self._reverse:
@@ -746,7 +751,9 @@ class Recorder:
         page = context.new_page()
         self.page = page
         page.expose_binding("__sop_emit", self._on_event)
-        page.add_init_script(build_init_script(self.env.browser.test_id_attribute))
+        page.add_init_script(
+        build_init_script(self.env.browser.test_id_attribute, overlay=True)
+    )
         page.on("dialog", lambda dialog: dialog.dismiss())
 
         self.console.header(f"sop record · {options.url} · {options.browser}")
@@ -858,12 +865,13 @@ class Recorder:
 # ---------------------------------------------------------------- 页面脚本
 
 
-def build_init_script(test_id_attribute: str) -> str:
+def build_init_script(test_id_attribute: str, *, overlay: bool = True) -> str:
     """生成注入到每个页面/iframe 的采集脚本。"""
     attr = json.dumps(test_id_attribute)
     return (
         _INIT_SCRIPT.replace("__SOP_TESTID_ATTR__", attr)
         .replace("__SOP_OVERLAY_ATTR__", json.dumps("data-sop-overlay"))
+        .replace("__SOP_OVERLAY_ENABLED__", "true" if overlay else "false")
     )
 
 
@@ -874,6 +882,7 @@ _INIT_SCRIPT = r"""
 
   const ATTR = __SOP_TESTID_ATTR__;
   const OVERLAY = __SOP_OVERLAY_ATTR__;
+  const SHOW_OVERLAY = __SOP_OVERLAY_ENABLED__;
   const isTop = window.top === window;
 
   let mode = null;
@@ -1219,7 +1228,7 @@ _INIT_SCRIPT = r"""
   }
 
   function installOverlay() {
-    if (!isTop || !document.body) return;
+    if (!SHOW_OVERLAY || !isTop || !document.body) return;
     const box = document.createElement('div');
     box.setAttribute(OVERLAY, '1');
     box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;' +

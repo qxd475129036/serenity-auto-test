@@ -1,0 +1,281 @@
+"""press / hover / check / dialog / new_tab / switch_tab / close_tab 动作测试。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import Page
+from pydantic import ValidationError
+
+from core.config import EnvConfig
+from core.console import Console
+from core.engine import BrowserSession, FlowRunner, RunOptions
+from core.errors import StepAssertion, StepFailure, StepTimeout
+from core.evidence import Evidence
+from core.models import Flow
+from core.redact import Redactor
+from core.steps import close_tab, dialog, hover, new_tab, press, switch_tab
+from core.steps import check as check_step
+from core.steps.base import StepContext
+from core.template import TemplateContext
+
+FIXTURE = (Path(__file__).parent / "fixtures" / "page.html").as_uri()
+
+
+def _step(action: str, **params):  # type: ignore[no-untyped-def]
+    flow = Flow.model_validate({"name": "f", "steps": [{"action": action, **params}]})
+    return flow.steps[0]
+
+
+def _context(page: Page, step, tmp_path: Path, timeout_ms: int = 5000) -> StepContext:  # type: ignore[no-untyped-def]
+    return StepContext(
+        page=page,
+        env={},
+        template=TemplateContext({"env": {}, "vars": {}}),
+        evidence=Evidence(tmp_path, "fail", Redactor()),
+        project_root=tmp_path,
+        timeout_ms=timeout_ms,
+        step=step,
+        redactor=Redactor(),
+    )
+
+
+def _runner(tmp_path: Path, playwright) -> FlowRunner:  # type: ignore[no-untyped-def]
+    # 复用 session 级 playwright，避免同线程启动第二个 sync manager
+    session = BrowserSession(
+        "chromium",
+        headless=True,
+        slow_mo=0,
+        test_id_attribute="data-test",
+        playwright=playwright,
+    )
+    runner = FlowRunner(
+        tmp_path, EnvConfig(name="test"), RunOptions(shots="fail"), Console(),
+        session=session,
+    )
+    return runner, session
+
+
+# ---- press ----
+
+
+def test_press_on_element(page: Page, tmp_path: Path) -> None:
+    step = _step("press", value="Enter", target={"testid": "press-input"})
+    ctx = _context(page, step, tmp_path)
+    press.run(step, ctx)
+    assert page.locator("#press-log").inner_text() == "key:Enter"
+
+
+def test_press_page_level(page: Page, tmp_path: Path) -> None:
+    step = _step("press", value="Escape")
+    ctx = _context(page, step, tmp_path)
+    press.run(step, ctx)
+    assert page.locator("#page-key-log").inner_text() == "key:Escape"
+
+
+def test_press_requires_value() -> None:
+    with pytest.raises(ValidationError):
+        _step("press")
+
+
+# ---- hover ----
+
+
+def test_hover_triggers_mouseover(page: Page, tmp_path: Path) -> None:
+    step = _step("hover", target={"testid": "hover-target"})
+    ctx = _context(page, step, tmp_path)
+    hover.run(step, ctx)
+    assert page.locator("#hover-log").inner_text() == "hovered"
+
+
+# ---- check ----
+
+
+def test_check_and_uncheck(page: Page, tmp_path: Path) -> None:
+    ctx = _context(page, _step("check", target={"testid": "agree"}), tmp_path)
+    check_step.run(_step("check", target={"testid": "agree"}), ctx)
+    assert page.locator("#agree").is_checked()
+    check_step.run(_step("check", target={"testid": "agree"}, checked=False), ctx)
+    assert not page.locator("#agree").is_checked()
+
+
+# ---- dialog ----
+
+
+def test_dialog_accept_confirm(page: Page, tmp_path: Path) -> None:
+    step = _step("dialog", target={"testid": "confirm"}, message_contains="confirm")
+    ctx = _context(page, step, tmp_path)
+    dialog.run(step, ctx)
+    assert page.locator("#confirm-result").inner_text() == "accepted"
+
+
+def test_dialog_dismiss_confirm(page: Page, tmp_path: Path) -> None:
+    step = _step("dialog", target={"testid": "confirm"}, decision="dismiss")
+    ctx = _context(page, step, tmp_path)
+    dialog.run(step, ctx)
+    assert page.locator("#confirm-result").inner_text() == "dismissed"
+
+
+def test_dialog_prompt_accept_with_text(page: Page, tmp_path: Path) -> None:
+    step = _step("dialog", target={"testid": "prompt"}, prompt_text="sop")
+    ctx = _context(page, step, tmp_path)
+    dialog.run(step, ctx)
+    assert page.locator("#prompt-result").inner_text() == "name:sop"
+
+
+def test_dialog_message_mismatch_raises_but_settles(page: Page, tmp_path: Path) -> None:
+    step = _step("dialog", target={"testid": "confirm"}, message_contains="不存在的文本")
+    ctx = _context(page, step, tmp_path)
+    with pytest.raises(StepAssertion):
+        dialog.run(step, ctx)
+    # 对话框必须已被处理，否则页面会一直阻塞
+    assert page.locator("#confirm-result").inner_text() == "accepted"
+
+
+def test_dialog_missing_times_out(page: Page, tmp_path: Path) -> None:
+    step = _step("dialog", target={"testid": "save"})
+    ctx = _context(page, step, tmp_path, timeout_ms=600)
+    with pytest.raises(StepTimeout):
+        dialog.run(step, ctx)
+
+
+def test_dialog_dismiss_rejects_prompt_text() -> None:
+    with pytest.raises(ValidationError):
+        _step("dialog", target={"testid": "confirm"}, decision="dismiss", prompt_text="x")
+
+
+# ---- 多标签 ----
+
+
+def test_new_tab_takeover_chain(page: Page, tmp_path: Path) -> None:
+    ctx = _context(page, _step("new_tab", target={"testid": "open-tab"}), tmp_path)
+    new_tab.run(_step("new_tab", target={"testid": "open-tab"}, **{"as": "tabinfo"}), ctx)
+    assert ctx.page is not page
+    assert "tab.html" in ctx.page.url
+    info = ctx.variables["tabinfo"]
+    assert "tab.html" in info["url"]
+    assert info["title"] == "Tab Page"
+    # 后续操作作用于新页面
+    assert ctx.page.locator("[data-test=tab-content]").inner_text() == "tab loaded"
+
+    switch_tab.run(_step("switch_tab", index=1), ctx)
+    assert ctx.page is page
+
+    switch_tab.run(_step("switch_tab"), ctx)
+    assert "tab.html" in ctx.page.url
+
+    close_tab.run(_step("close_tab"), ctx)
+    assert ctx.page is page
+    assert len(ctx.page.context.pages) == 1
+
+
+def test_switch_tab_by_url_contains(page: Page, tmp_path: Path) -> None:
+    ctx = _context(page, _step("switch_tab", url_contains="tab.html"), tmp_path)
+    new_tab.run(_step("new_tab", target={"testid": "open-tab"}), ctx)
+    switch_tab.run(_step("switch_tab", index=1), ctx)
+    assert ctx.page is page
+    switch_tab.run(_step("switch_tab", url_contains="tab.html"), ctx)
+    assert "tab.html" in ctx.page.url
+
+
+def test_switch_tab_index_out_of_range(page: Page, tmp_path: Path) -> None:
+    step = _step("switch_tab", index=5)
+    ctx = _context(page, step, tmp_path)
+    with pytest.raises(StepFailure):
+        switch_tab.run(step, ctx)
+
+
+def test_switch_tab_url_matches_multiple(page: Page, tmp_path: Path) -> None:
+    ctx = _context(page, _step("switch_tab", url_contains="tab.html"), tmp_path)
+    new_tab.run(_step("new_tab", target={"testid": "open-tab"}), ctx)
+    switch_tab.run(_step("switch_tab", index=1), ctx)
+    new_tab.run(_step("new_tab", target={"testid": "open-tab"}), ctx)
+    switch_tab.run(_step("switch_tab", index=1), ctx)
+    step = _step("switch_tab", url_contains="tab.html")
+    with pytest.raises(StepFailure):
+        switch_tab.run(step, ctx)
+
+
+def test_switch_tab_rejects_conflicting_selectors() -> None:
+    with pytest.raises(ValidationError):
+        _step("switch_tab", index=1, url_contains="x")
+
+
+def test_new_tab_without_new_page_times_out(page: Page, tmp_path: Path) -> None:
+    step = _step("new_tab", target={"testid": "save"})
+    ctx = _context(page, step, tmp_path, timeout_ms=600)
+    with pytest.raises(StepTimeout):
+        new_tab.run(step, ctx)
+
+
+def test_close_last_tab_fails(page: Page, tmp_path: Path) -> None:
+    step = _step("close_tab")
+    ctx = _context(page, step, tmp_path)
+    with pytest.raises(StepFailure):
+        close_tab.run(step, ctx)
+
+
+# ---- 引擎级集成：后续步骤与失败证据跟随当前页面 ----
+
+
+def test_engine_follows_new_tab_for_subsequent_steps(
+    tmp_path: Path, playwright_instance
+) -> None:
+    flow = Flow.model_validate(
+        {
+            "name": "tabs",
+            "default_step_timeout": 2,
+            "steps": [
+                {"action": "goto", "url": FIXTURE},
+                {"action": "new_tab", "target": {"testid": "open-tab"}},
+                {
+                    "action": "assert",
+                    "target": {"testid": "tab-content"},
+                    "text": "tab loaded",
+                },
+            ],
+        }
+    )
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    runner, session = _runner(tmp_path, playwright_instance)
+    try:
+        result = runner.run(flow, run_dir)
+    finally:
+        session.close()
+    assert result.ok, result.error
+
+
+def test_engine_failure_evidence_uses_current_page(
+    tmp_path: Path, playwright_instance
+) -> None:
+    flow = Flow.model_validate(
+        {
+            "name": "tabs-fail",
+            "default_step_timeout": 2,
+            "steps": [
+                {"action": "goto", "url": FIXTURE},
+                {"action": "new_tab", "target": {"testid": "open-tab"}},
+                {
+                    "action": "assert",
+                    "target": {"testid": "missing-on-tab"},
+                    "state": "attached",
+                },
+            ],
+        }
+    )
+    run_dir = tmp_path / "run2"
+    run_dir.mkdir()
+    runner, session = _runner(tmp_path, playwright_instance)
+    try:
+        result = runner.run(flow, run_dir)
+    finally:
+        session.close()
+    assert not result.ok
+    failed = result.steps[2]
+    assert failed.status == "failed"
+    assert failed.failure is not None
+    assert failed.failure.html_path is not None
+    # 失败现场应采集自新标签页而不是原页面
+    assert "Tab Page" in failed.failure.html_excerpt

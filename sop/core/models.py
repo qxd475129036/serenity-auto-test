@@ -43,6 +43,36 @@ def _format_validation_error(exc: ValidationError) -> str:
     return "\n".join(lines)
 
 
+class When(BaseModel):
+    """步骤执行条件；条件不满足时步骤标记为 skipped，而不是失败。
+
+    变量类条件写作 ``{var: 变量名, equals/not_equals/contains/truthy/exists: ...}``；
+    页面类条件写作 ``{url_contains: ...}`` 或 ``{visible/hidden: 定位描述}``。
+    """
+
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+    var: str | None = None
+    equals: Any = None
+    not_equals: Any = None
+    contains: str | None = None
+    truthy: bool | None = None
+    exists: bool | None = None
+    url_contains: str | None = None
+    visible: Target | None = None
+    hidden: Target | None = None
+
+    @model_validator(mode="after")
+    def _check(self) -> "When":
+        variable_ops = {"equals", "not_equals", "contains", "truthy", "exists"}
+        set_fields = set(self.model_fields_set)
+        if not set_fields:
+            raise ValueError("when 至少需要一个条件")
+        if set_fields & variable_ops and not self.var:
+            raise ValueError("equals/not_equals/contains/truthy/exists 必须和 var 一起使用")
+        return self
+
+
 class Step(BaseModel):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
@@ -53,6 +83,9 @@ class Step(BaseModel):
     retry_on_timeout: bool | None = None
     optional: bool = False
     key: bool = False
+    when: When | None = None
+    foreach: str | list[Any] | None = None
+    foreach_as: str = "item"
     params: BaseModel = Field(exclude=True)
 
     @model_validator(mode="before")
@@ -101,6 +134,8 @@ class Flow(BaseModel):
     storage_state: str | None = None
     save_storage_state: str | None = None
     requires: list[str] = Field(default_factory=list)
+    # 只读流程（不改数据）可被 --workers 并行执行；默认串行
+    readonly: bool = False
     include_steps: list[str] = Field(default_factory=list)
     locators: dict[str, Target] = Field(default_factory=dict)
     steps: list[Step] = Field(min_length=1)
