@@ -453,6 +453,44 @@ def test_record_extract_and_paste_uses_variable(
     assert flow.steps[2].params.value == "{{hello}}"  # type: ignore[attr-defined]
 
 
+def test_variable_panel_fills_focused_input(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(url=FIXTURE.as_uri(), out=tmp_path / "vars.yaml", headless=True)
+    recorder = Recorder(REPO_ROOT, env)
+    logs: list[str] = []
+
+    autopilot = """
+    setTimeout(() => {
+      document.querySelector('[data-sop-act=extract]').click();
+      document.querySelector('#hello').click();
+    }, 200);
+    setTimeout(() => {
+      const rows = document.querySelectorAll('[data-sop-var]');
+      const row = document.querySelector('[data-sop-var=hello]');
+      const input = document.querySelector('[data-test=username]');
+      input.focus();
+      if (row) row.click();
+      console.log('vars=' + rows.length);
+      console.log('filled=' + input.value);
+    }, 700);
+    setTimeout(() => document.querySelector('[data-sop-act=stop]').click(), 1000);
+    """
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        page.on("console", lambda msg: logs.append(msg.text))
+        page.evaluate(autopilot)
+
+    out = recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    flow = load_flow(out, REPO_ROOT)
+    assert "vars=1" in logs
+    assert "filled=Hello World" in logs
+    assert [step.action for step in flow.steps] == ["goto", "extract", "fill"]
+    assert flow.steps[2].params.target.testid == "username"  # type: ignore[attr-defined]
+    assert flow.steps[2].params.value == "{{hello}}"  # type: ignore[attr-defined]
+
+
 def test_paste_value_auto_adds_extract(
     tmp_path: Path, playwright_instance
 ) -> None:  # type: ignore[no-untyped-def]

@@ -533,13 +533,22 @@ class Recorder:
             self.builder.warnings.append(message)
         self.console.warn(message)
 
-    def _on_event(self, source: dict[str, Any], payload: Any) -> None:
+    def _on_event(self, source: dict[str, Any], payload: Any) -> Any:
         try:
-            self._handle(payload)
+            return self._handle(payload)
         except Exception as exc:  # noqa: BLE001 - 录制过程中不能因为单个事件崩掉
             self._warn(f"录制事件处理失败: {exc}")
+            return None
 
-    def _handle(self, payload: Any) -> None:
+    def _vars_payload(self, source: Any = None) -> dict[str, Any]:
+        """浮层变量列表面板的数据源；跨页面导航后由页面脚本重新拉取。"""
+        return {
+            "vars": [
+                {"name": name, "value": value} for name, value in self._variables
+            ]
+        }
+
+    def _handle(self, payload: Any) -> Any:
         if not isinstance(payload, dict) or self.builder is None or self.values is None:
             return
 
@@ -560,7 +569,11 @@ class Recorder:
         elif kind == "fill":
             raw_value = payload.get("value")
             text = "" if raw_value is None else str(raw_value)
-            variable = self._variable_for_value(text)
+            # 浮层变量面板点击写入时会显式带上变量名，优先于按值反查，
+            # 这样空值和短值也能稳定录成 {{变量}}。
+            variable = self._known_variable(payload.get("variable"))
+            if variable is None:
+                variable = self._variable_for_value(text)
             source = payload.get("source")
             if variable is None and isinstance(source, dict):
                 variable = self._ensure_variable(Descriptor.from_payload(source), text)
@@ -572,7 +585,8 @@ class Recorder:
                 )
             self.builder.add_fill(target, value, f"输入 {descriptor.label()}")
         elif kind == "extract":
-            self._add_extract(payload, descriptor, target)
+            name = self._add_extract(payload, descriptor, target)
+            return {"type": "extract", "name": name}
         elif kind == "async_ready":
             key = target_key(target)
             if key in self._async_seen:
@@ -647,6 +661,13 @@ class Recorder:
             value, descriptor.field_name, descriptor.input_type
         )
 
+    def _known_variable(self, name: Any) -> str | None:
+        if not isinstance(name, str) or not name:
+            return None
+        if any(stored_name == name for stored_name, _ in self._variables):
+            return name
+        return None
+
     def _variable_for_value(self, value: str) -> str | None:
         if len(value) < 2:
             return None
@@ -677,7 +698,7 @@ class Recorder:
 
     def _add_extract(
         self, payload: dict[str, Any], descriptor: Descriptor, target: Target
-    ) -> None:
+    ) -> str:
         assert self.builder is not None
         raw_value = payload.get("value")
         value = "" if raw_value is None else str(raw_value)
@@ -692,6 +713,7 @@ class Recorder:
             target=target,
             **params,
         )
+        return name
 
     def _variable_name(self, descriptor: Descriptor) -> str:
         base = descriptor.field_name or ""
@@ -758,6 +780,7 @@ class Recorder:
         page = context.new_page()
         self.page = page
         page.expose_binding("__sop_emit", self._on_event)
+        page.expose_binding("__sop_vars", self._vars_payload)
         page.add_init_script(
         build_init_script(self.env.browser.test_id_attribute, overlay=True)
     )
@@ -766,6 +789,7 @@ class Recorder:
         self.console.header(f"sop record · {options.url} · {options.browser}")
         self.console.line(
             "在浏览器里正常操作；右下角浮层可截图/等待/断言/提取/结束，"
+            "提取的变量会列在浮层下方，点击可填入当前输入框；"
             "快捷键 Alt+S / Alt+W / Alt+A / Alt+X / Alt+E。"
         )
         self.console.line()
@@ -895,8 +919,12 @@ _INIT_SCRIPT = r"""
   let mode = null;
   let recorded = 0;
   let overlayStatus = null;
+  let overlayVarTitle = null;
+  let overlayVarList = null;
+  let lastEditable = null;
   let lastClickAt = 0;
   const inputTimers = new WeakMap();
+  const suppressedUntil = new WeakMap();
 
   const collapse = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
@@ -908,10 +936,20 @@ _INIT_SCRIPT = r"""
       frameUrl: location.href
     }, extra || {});
     if (target) payload.target = target;
-    try { window.__sop_emit(payload); } catch (error) {}
+    let pending = null;
+    try { pending = window.__sop_emit(payload); } catch (error) {}
     if (!silent) {
       recorded += 1;
       if (overlayStatus) overlayStatus.textContent = '已记录 ' + recorded + ' 个动作';
+    }
+    return pending;
+  }
+
+  function afterEmit(pending, callback) {
+    if (pending && typeof pending.then === 'function') {
+      pending.then(callback, callback);
+    } else {
+      callback();
     }
   }
 
@@ -1270,6 +1308,101 @@ _INIT_SCRIPT = r"""
     setTimeout(() => node.remove(), 1600);
   }
 
+  function editableElement(node) {
+    if (!(node instanceof Element)) return null;
+    if (node.tagName !== 'INPUT' && node.tagName !== 'TEXTAREA') return null;
+    const type = (node.getAttribute('type') || 'text').toLowerCase();
+    if (['checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'hidden'].includes(type)) {
+      return null;
+    }
+    if (node.disabled || node.readOnly) return null;
+    return node;
+  }
+
+  function setNativeValue(el, value) {
+    const proto = el.tagName === 'TEXTAREA'
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (descriptor && descriptor.set) descriptor.set.call(el, value);
+    else el.value = value;
+  }
+
+  function renderVariables(entries) {
+    if (!overlayVarList) return;
+    overlayVarList.textContent = '';
+    if (overlayVarTitle) {
+      overlayVarTitle.textContent = '变量 (' + entries.length + ')';
+    }
+    if (!entries.length) {
+      const empty = document.createElement('div');
+      empty.setAttribute(OVERLAY, '1');
+      empty.textContent = '暂无，Alt+X 提取';
+      empty.style.cssText = 'opacity:.55;font-size:12px';
+      overlayVarList.appendChild(empty);
+      return;
+    }
+    entries.forEach((entry) => {
+      if (!entry || typeof entry.name !== 'string') return;
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.setAttribute(OVERLAY, '1');
+      row.setAttribute('data-sop-var', entry.name);
+      row.title = '点击填入当前输入框';
+      row.style.cssText = 'display:block;width:100%;text-align:left;cursor:pointer;' +
+        'border:0;border-radius:6px;padding:4px 6px;background:#1f2937;color:#fff;' +
+        'font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden';
+      const nameNode = document.createElement('div');
+      nameNode.textContent = '{{' + entry.name + '}}';
+      nameNode.style.cssText = 'font-weight:600;white-space:nowrap;overflow:hidden;' +
+        'text-overflow:ellipsis';
+      const valueNode = document.createElement('div');
+      const preview = collapse(entry.value);
+      valueNode.textContent = preview
+        ? (preview.length > 40 ? preview.slice(0, 40) + '…' : preview)
+        : '(空)';
+      valueNode.style.cssText = 'opacity:.65;white-space:nowrap;overflow:hidden;' +
+        'text-overflow:ellipsis';
+      row.appendChild(nameNode);
+      row.appendChild(valueNode);
+      row.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        applyVariable(entry);
+      }, true);
+      overlayVarList.appendChild(row);
+    });
+  }
+
+  function refreshVariables() {
+    if (!isTop || !window.__sop_vars) return;
+    try {
+      Promise.resolve(window.__sop_vars()).then((data) => {
+        renderVariables((data && data.vars) || []);
+      }).catch(() => {});
+    } catch (error) {}
+  }
+
+  function applyVariable(entry) {
+    if (!entry || typeof entry.name !== 'string') return;
+    const active = editableElement(document.activeElement);
+    const el = active || (lastEditable && lastEditable.isConnected ? lastEditable : null);
+    if (!el) {
+      toast('请先点击要填入的输入框，再点变量');
+      return;
+    }
+    const value = String(entry.value == null ? '' : entry.value);
+    el.focus();
+    // 程序写入触发的 input/change 不再重复录制，只保留下面带变量名的 fill。
+    suppressedUntil.set(el, Date.now() + 600);
+    setNativeValue(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    emit('fill', describe(el), { value: value, variable: entry.name, form: true });
+    lastEditable = el;
+    toast('已填入 {{' + entry.name + '}}');
+  }
+
   function setMode(next) {
     mode = next;
     const labels = {
@@ -1367,7 +1500,22 @@ _INIT_SCRIPT = r"""
       }, true);
       box.appendChild(button);
     });
+
+    const varsTitle = document.createElement('div');
+    varsTitle.setAttribute(OVERLAY, '1');
+    varsTitle.textContent = '变量 (0)';
+    varsTitle.style.cssText = 'font-weight:600;margin-top:2px';
+    box.appendChild(varsTitle);
+    const varsList = document.createElement('div');
+    varsList.setAttribute(OVERLAY, '1');
+    varsList.style.cssText = 'display:flex;flex-direction:column;gap:4px;' +
+      'max-height:150px;overflow:auto';
+    box.appendChild(varsList);
+    overlayVarTitle = varsTitle;
+    overlayVarList = varsList;
+
     document.body.appendChild(box);
+    refreshVariables();
   }
 
   document.addEventListener('click', (event) => {
@@ -1408,10 +1556,11 @@ _INIT_SCRIPT = r"""
     } else if (current === 'wait') {
       emit('wait_for', target);
     } else if (current === 'extract') {
-      emit('extract', target, {
+      const pending = emit('extract', target, {
         value: isForm ? (el.value || '') : collapse(el.innerText).slice(0, 4000),
         form: isForm
       });
+      afterEmit(pending, refreshVariables);
     } else {
       lastClickAt = Date.now();
       emit('click', target);
@@ -1422,18 +1571,21 @@ _INIT_SCRIPT = r"""
   document.addEventListener('input', (event) => {
     const el = event.target;
     if (!(el instanceof Element) || el.closest('[' + OVERLAY + ']')) return;
+    if (Date.now() < (suppressedUntil.get(el) || 0)) return;
     if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') return;
     const type = (el.getAttribute('type') || 'text').toLowerCase();
     if (['checkbox', 'radio', 'file', 'submit', 'button', 'reset'].includes(type)) return;
     clearTimeout(inputTimers.get(el));
     inputTimers.set(el, setTimeout(() => {
-      emit('fill', describe(el), { value: el.value });
+      const pending = emit('fill', describe(el), { value: el.value });
+      afterEmit(pending, refreshVariables);
     }, 300));
   }, true);
 
   document.addEventListener('change', (event) => {
     const el = event.target;
     if (!(el instanceof Element) || el.closest('[' + OVERLAY + ']')) return;
+    if (Date.now() < (suppressedUntil.get(el) || 0)) return;
     if (el.tagName === 'SELECT') {
       const option = el.selectedOptions && el.selectedOptions[0];
       emit('select', describe(el), {
@@ -1446,10 +1598,16 @@ _INIT_SCRIPT = r"""
     const type = (el.getAttribute('type') || 'text').toLowerCase();
     if (['checkbox', 'radio', 'file', 'submit', 'button', 'reset'].includes(type)) return;
     clearTimeout(inputTimers.get(el));
-    emit('fill', describe(el), {
+    const pending = emit('fill', describe(el), {
       value: el.value,
       source: findValueSource(el.value, el)
     });
+    afterEmit(pending, refreshVariables);
+  }, true);
+
+  document.addEventListener('focusin', (event) => {
+    const el = editableElement(event.target);
+    if (el) lastEditable = el;
   }, true);
 
   window.addEventListener('keydown', (event) => {

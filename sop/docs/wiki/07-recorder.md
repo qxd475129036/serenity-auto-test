@@ -54,7 +54,8 @@ class RecordOptions:
 | change（input/textarea） | 输入框失焦变化 | `fill`（带 `source`，用于粘贴溯源） |
 | keydown | Alt+S/W/A/X/E | 截图 / 等待 / 断言 / 提取 / 结束 |
 
-事件通过 `page.expose_binding("__sop_emit", recorder._on_event)` 回传 Python。
+事件通过 `page.expose_binding("__sop_emit", recorder._on_event)` 回传 Python；
+浮层通过 `__sop_vars` 拉取当前已提取变量列表（页面导航后重新拉取）。
 
 ### 3.2 浮层与快捷键
 
@@ -67,6 +68,13 @@ class RecordOptions:
 | 断言文本 | Alt+A | 一次性模式：下一次点击生成 `assert`（输入框生成 value 断言） |
 | 提取变量 | Alt+X | 一次性模式：下一次点击把元素文本/输入值存成变量 |
 | 结束录制 | Alt+E | 保存 YAML 并关闭浏览器 |
+
+浮层底部是变量面板，列出每次「提取变量」得到的 `{{名称}}` 和值预览：
+
+- 点击某个变量会写入当前/最近聚焦的输入框（也支持 textarea）；
+- 写入时触发 `input` / `change`，让 React/Vue 等受控组件同步状态；
+- 同时生成一条 `fill`，值为 `{{变量名}}`，不依赖字面量反查，空值和短值也能正确录成变量；
+- 没有聚焦输入框时给出提示，不会写入页面上的任意元素。
 
 ### 3.3 异步等待自动补齐
 
@@ -137,7 +145,7 @@ testid + role/name + text + xpath + css（+ 可选 frame / within）
 - 敏感判断：`input_type == password` 或字段名匹配 `pass|secret|token|key|credential`。
 - 敏感值正好等于某个 env 变量 → 写 `{{env.<key>}}`。
 - 否则写字段级占位符（如 `decrypt-password` → `{{env.decrypt_password}}`）并告警提示补齐配置。
-- 提取的变量在粘贴到其他输入框时写 `{{变量名}}`。
+- 提取的变量在粘贴到其他输入框时写 `{{变量名}}`；也可以在浮层变量面板点击变量直接填入当前输入框。
 
 ## 7. 页面对象复用 `PageObjectIndex`
 
