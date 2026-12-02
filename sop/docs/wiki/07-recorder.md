@@ -198,4 +198,4 @@ goto 地址若等于 `env.base_url` 或以 `base_url/` 开头，写成 `{{env.ba
 - 多标签页
 - 剪贴板内容读取/校验；
 - 循环、数据驱动、复杂嵌套容器（可录制后手工调整 `within`）；
-- 除「按钮 disabled → 恢复」外的任意异步结果自动等待（其余用 Alt+W 标记）。
+- 除已自动覆盖的异步模式外的任意异步结果自动等待（已覆盖：按钮 disabled → 恢复、`fill` 值被异步重置、jquery-simple-combobox 选项加载；其余用 Alt+W 标记）。

@@ -103,6 +103,9 @@ class Params(BaseModel):
 - 都先 `resolve_or_timeout(ctx, params.target)` 再对 `resolved.first` 操作。
 - `click`：`click(button=..., click_count=...)`。
 - `fill`：`clear=True` 用 `fill(text)`；否则 `press_sequentially(text)` 追加输入。
+  填入后会回读确认值未被页面异步重置（被重置则在超时预算内重试）；命中
+  jquery-simple-combobox（`.scombobox-display`）时走专属路径：先等下拉选项加载完成，
+  再优先调插件 `val()` 写入并校验隐藏值 `.scombobox-value`，文本与选项不匹配时快速失败。
 - `select`：`model_validator` 强制 `value` / `label` 二选一。
 
 ### 4.3 `wait_for`

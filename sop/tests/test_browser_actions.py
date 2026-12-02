@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,7 @@ from core.redact import Redactor
 from core.steps import (
     close_tab,
     dialog,
+    fill as fill_step,
     hover,
     new_tab,
     press,
@@ -32,6 +34,9 @@ from core.steps.base import StepContext
 from core.template import TemplateContext
 
 FIXTURE = (Path(__file__).parent / "fixtures" / "page.html").as_uri()
+SCOMBOBOX_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "scombobox.html"
+).as_uri()
 
 
 def _step(action: str, **params):  # type: ignore[no-untyped-def]
@@ -363,3 +368,100 @@ def test_perform_does_not_retry_deterministic_errors(
     with pytest.raises(StepFailure):
         perform("点击", Target(testid="save"), ctx, action)
     assert calls["count"] == 1
+
+
+# ---- fill 值稳定：异步重置的 combobox 类控件 ----
+
+
+def test_fill_succeeds_when_value_stable(
+    page: Page, tmp_path: Path
+) -> None:
+    step = _step("fill", value="Alice", target={"testid": "username"})
+    ctx = _context(page, step, tmp_path, timeout_ms=3000)
+    fill_step.run(step, ctx)
+    assert page.input_value("#username") == "Alice"
+
+
+def test_fill_retries_after_value_reset_async(
+    page: Page, tmp_path: Path
+) -> None:
+    """模拟 combobox 加载完成时清空输入框：只重置一次，重试应成功写入。"""
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#username');
+          let reset = true;
+          el.addEventListener('input', () => {
+            if (reset) {
+              reset = false;
+              setTimeout(() => { el.value = ''; }, 100);
+            }
+          });
+        }"""
+    )
+    step = _step("fill", value="hello", target={"testid": "username"})
+    ctx = _context(page, step, tmp_path, timeout_ms=4000)
+    fill_step.run(step, ctx)
+    assert page.input_value("#username") == "hello"
+
+
+def test_fill_times_out_when_value_keeps_reset(
+    page: Page, tmp_path: Path
+) -> None:
+    """值持续被页面重置时，应在预算内超时失败，而不是默默通过。"""
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#username');
+          el.addEventListener('input', () => {
+            setTimeout(() => { el.value = ''; }, 50);
+          });
+        }"""
+    )
+    step = _step("fill", value="hello", target={"testid": "username"})
+    ctx = _context(page, step, tmp_path, timeout_ms=800)
+    with pytest.raises(StepTimeout):
+        fill_step.run(step, ctx)
+
+
+# ---- jquery-simple-combobox 专属路径 ----
+
+
+def test_fill_scombobox_waits_for_async_options(
+    page: Page, tmp_path: Path
+) -> None:
+    """选项在页面打开 300ms 后才加载：fill 应等到加载完成再写入，隐藏值正确。"""
+    page.goto(SCOMBOBOX_FIXTURE)
+    step = _step("fill", value="上海", target={"testid": "city"})
+    ctx = _context(page, step, tmp_path, timeout_ms=4000)
+    fill_step.run(step, ctx)
+    # 显示框文本与隐藏提交值都正确
+    assert page.input_value(".scombobox-display") == "上海"
+    assert page.input_value(".scombobox-value") == "city-1"
+    # 模拟提交：拿到的是隐藏值而不是显示文本
+    page.click("#submit-btn")
+    assert page.evaluate("() => window.__submittedValue") == "city-1"
+
+
+def test_fill_scombobox_no_match_fails_fast(
+    page: Page, tmp_path: Path
+) -> None:
+    """填入文本与所有选项都不匹配时，应快速失败并给出明确原因，而非烧完超时。"""
+    page.goto(SCOMBOBOX_FIXTURE)
+    step = _step("fill", value="杭州", target={"testid": "city"})
+    ctx = _context(page, step, tmp_path, timeout_ms=4000)
+    started = time.monotonic()
+    with pytest.raises(StepTimeout) as exc_info:
+        fill_step.run(step, ctx)
+    elapsed = time.monotonic() - started
+    # 确定性失败不应耗满 4s
+    assert elapsed < 2.0
+    assert "no-match" in str(exc_info.value)
+
+
+def test_fill_scombobox_plain_input_still_generic(
+    page: Page, tmp_path: Path
+) -> None:
+    """非 scombobox 输入框仍走通用路径，不受专属逻辑影响。"""
+    step = _step("fill", value="Bob", target={"testid": "username"})
+    ctx = _context(page, step, tmp_path, timeout_ms=3000)
+    fill_step.run(step, ctx)
+    assert page.input_value("#username") == "Bob"

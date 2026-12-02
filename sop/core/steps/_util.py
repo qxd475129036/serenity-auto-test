@@ -66,13 +66,17 @@ def perform(
     *,
     state: str = "visible",
     multiple: bool = False,
+    timeout_ms: int | None = None,
 ) -> T:
     """定位并执行动作；元素被框架重渲染 detached 时重新定位并在预算内重试。
 
     重试只发生在动作因「节点已卸载 / 执行上下文被销毁」而明确失败时，
     不会用固定 sleep 或等待全局网络空闲来猜测页面状态。
+
+    timeout_ms 覆盖默认的 ctx.timeout_ms，供外层循环把剩余预算传进来。
     """
-    deadline = monotonic() + ctx.timeout_ms / 1000
+    budget = ctx.timeout_ms if timeout_ms is None else timeout_ms
+    deadline = monotonic() + budget / 1000
     attempts = 0
 
     while True:
