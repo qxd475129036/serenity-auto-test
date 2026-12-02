@@ -560,6 +560,9 @@ class Recorder:
             self._shot_count += 1
             self.builder.add("screenshot", name=f"截图 {self._shot_count}")
             return
+        if kind == "delete_variable":
+            self._delete_variable(payload.get("name"))
+            return
 
         descriptor = Descriptor.from_payload(payload.get("target") or {})
         target = choose_target(descriptor)
@@ -660,6 +663,19 @@ class Recorder:
         return self.values.for_input(
             value, descriptor.field_name, descriptor.input_type
         )
+
+    def _delete_variable(self, name: Any) -> None:
+        """删除浮层变量列表中的单个变量，并移除对应的 extract 步骤。"""
+        if not isinstance(name, str) or not name or self.builder is None:
+            return
+        if not any(stored_name == name for stored_name, _ in self._variables):
+            return
+        self._variables = [item for item in self._variables if item[0] != name]
+        for index in range(len(self.builder.steps) - 1, -1, -1):
+            step = self.builder.steps[index]
+            if step.get("action") == "extract" and step.get("as") == name:
+                self.builder.steps.pop(index)
+                break
 
     def _known_variable(self, name: Any) -> str | None:
         if not isinstance(name, str) or not name:
@@ -789,7 +805,8 @@ class Recorder:
         self.console.header(f"sop record · {options.url} · {options.browser}")
         self.console.line(
             "在浏览器里正常操作；右下角浮层可截图/等待/断言/提取/结束，"
-            "提取的变量会列在浮层下方，点击可填入当前输入框；"
+            "提取的变量会列在浮层按钮上方（最多完整显示 10 条，超出可滚动），"
+            "点击可填入当前输入框，点 × 可删除；"
             "快捷键 Alt+S / Alt+W / Alt+A / Alt+X / Alt+E。"
         )
         self.console.line()
@@ -1306,8 +1323,9 @@ _INIT_SCRIPT = r"""
     const node = document.createElement('div');
     node.setAttribute(OVERLAY, '1');
     node.textContent = message;
-    node.style.cssText = 'position:fixed;right:16px;bottom:270px;z-index:2147483647;' +
-      'background:#111827;color:#fff;padding:6px 10px;border-radius:6px;' +
+    node.style.cssText = 'position:fixed;right:222px;bottom:16px;z-index:2147483647;' +
+      'max-width:calc(100vw - 238px);background:#111827;color:#fff;' +
+      'padding:6px 10px;border-radius:6px;' +
       'font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;opacity:.95';
     document.body.appendChild(node);
     setTimeout(() => node.remove(), 1600);
@@ -1354,25 +1372,39 @@ _INIT_SCRIPT = r"""
       row.setAttribute(OVERLAY, '1');
       row.setAttribute('data-sop-var', entry.name);
       row.title = '点击填入当前输入框';
-      row.style.cssText = 'display:block;width:100%;text-align:left;cursor:pointer;' +
-        'border:0;border-radius:6px;padding:4px 6px;background:#1f2937;color:#fff;' +
-        'font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden';
-      const nameNode = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:6px;flex:0 0 auto;' +
+        'width:100%;height:24px;box-sizing:border-box;text-align:left;cursor:pointer;' +
+        'border:0;border-radius:6px;padding:0 6px;background:#1f2937;color:#fff;' +
+        'font:12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;overflow:hidden';
+      const nameNode = document.createElement('span');
       nameNode.textContent = '{{' + entry.name + '}}';
-      nameNode.style.cssText = 'font-weight:600;white-space:nowrap;overflow:hidden;' +
-        'text-overflow:ellipsis';
-      const valueNode = document.createElement('div');
+      nameNode.style.cssText = 'font-weight:600;flex:0 1 auto;max-width:55%;white-space:nowrap;' +
+        'overflow:hidden;text-overflow:ellipsis';
+      const valueNode = document.createElement('span');
       const preview = collapse(entry.value);
       valueNode.textContent = preview
         ? (preview.length > 40 ? preview.slice(0, 40) + '…' : preview)
         : '(空)';
-      valueNode.style.cssText = 'opacity:.65;white-space:nowrap;overflow:hidden;' +
-        'text-overflow:ellipsis';
+      valueNode.style.cssText = 'opacity:.65;flex:1;min-width:0;white-space:nowrap;' +
+        'overflow:hidden;text-overflow:ellipsis';
+      const del = document.createElement('span');
+      del.setAttribute(OVERLAY, '1');
+      del.setAttribute('data-sop-var-del', entry.name);
+      del.title = '删除 {{' + entry.name + '}}';
+      del.textContent = '×';
+      del.style.cssText = 'flex:0 0 auto;padding:0 2px;cursor:pointer;' +
+        'color:#fca5a5;font-size:14px;line-height:1';
       row.appendChild(nameNode);
       row.appendChild(valueNode);
+      row.appendChild(del);
       row.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (event.target instanceof Element &&
+            event.target.closest('[data-sop-var-del]')) {
+          deleteVariable(entry);
+          return;
+        }
         applyVariable(entry);
       }, true);
       overlayVarList.appendChild(row);
@@ -1406,6 +1438,13 @@ _INIT_SCRIPT = r"""
     emit('fill', describe(el), { value: value, variable: entry.name, form: true });
     lastEditable = el;
     toast('已填入 {{' + entry.name + '}}');
+  }
+
+  function deleteVariable(entry) {
+    if (!entry || typeof entry.name !== 'string') return;
+    const pending = emit('delete_variable', null, { name: entry.name }, true);
+    afterEmit(pending, refreshVariables);
+    toast('已删除 {{' + entry.name + '}}');
   }
 
   // disabled / 被遮罩的控件不派发 click，改用 elementFromPoint 取鼠标指向的元素
@@ -1512,6 +1551,7 @@ _INIT_SCRIPT = r"""
     box.setAttribute(OVERLAY, '1');
     box.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483647;' +
       'display:flex;flex-direction:column;gap:6px;padding:10px;border-radius:10px;' +
+      'box-sizing:border-box;max-height:calc(100vh - 32px);overflow-y:auto;' +
       'background:rgba(17,24,39,.92);color:#fff;width:190px;' +
       'font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;' +
       'box-shadow:0 8px 24px rgba(0,0,0,.35)';
@@ -1526,6 +1566,19 @@ _INIT_SCRIPT = r"""
     status.style.cssText = 'opacity:.75;margin-bottom:4px';
     box.appendChild(status);
     overlayStatus = status;
+
+    const varsTitle = document.createElement('div');
+    varsTitle.setAttribute(OVERLAY, '1');
+    varsTitle.textContent = '变量 (0)';
+    varsTitle.style.cssText = 'font-weight:600;margin-top:2px';
+    const varsList = document.createElement('div');
+    varsList.setAttribute(OVERLAY, '1');
+    varsList.style.cssText = 'display:flex;flex-direction:column;gap:4px;' +
+      'max-height:276px;overflow-y:auto;overflow-x:hidden';
+    overlayVarTitle = varsTitle;
+    overlayVarList = varsList;
+    box.appendChild(varsTitle);
+    box.appendChild(varsList);
 
     const buttons = [
       ['shot', '截图 (Alt+S)'],
@@ -1555,19 +1608,6 @@ _INIT_SCRIPT = r"""
       }, true);
       box.appendChild(button);
     });
-
-    const varsTitle = document.createElement('div');
-    varsTitle.setAttribute(OVERLAY, '1');
-    varsTitle.textContent = '变量 (0)';
-    varsTitle.style.cssText = 'font-weight:600;margin-top:2px';
-    box.appendChild(varsTitle);
-    const varsList = document.createElement('div');
-    varsList.setAttribute(OVERLAY, '1');
-    varsList.style.cssText = 'display:flex;flex-direction:column;gap:4px;' +
-      'max-height:150px;overflow:auto';
-    box.appendChild(varsList);
-    overlayVarTitle = varsTitle;
-    overlayVarList = varsList;
 
     document.body.appendChild(box);
     refreshVariables();

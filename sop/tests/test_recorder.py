@@ -492,6 +492,118 @@ def test_variable_panel_fills_focused_input(
     assert flow.steps[2].params.value == "{{hello}}"  # type: ignore[attr-defined]
 
 
+def test_variable_panel_delete_removes_single_variable(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(url=FIXTURE.as_uri(), out=tmp_path / "delete-vars.yaml", headless=True)
+    recorder = Recorder(REPO_ROOT, env)
+    logs: list[str] = []
+
+    autopilot = """
+    setTimeout(() => {
+      document.querySelector('[data-sop-act=extract]').click();
+      document.querySelector('#hello').click();
+    }, 200);
+    setTimeout(() => {
+      document.querySelector('[data-sop-act=extract]').click();
+      document.querySelector('#list').click();
+    }, 450);
+    setTimeout(() => {
+      const before = document.querySelectorAll('[data-sop-var]').length;
+      const del = document.querySelector('[data-sop-var-del=hello]');
+      if (del) del.click();
+      setTimeout(() => {
+        const after = document.querySelectorAll('[data-sop-var]').length;
+        console.log('before=' + before);
+        console.log('after=' + after);
+        document.querySelector('[data-sop-act=stop]').click();
+      }, 250);
+    }, 750);
+    """
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        page.on("console", lambda msg: logs.append(msg.text))
+        page.evaluate(autopilot)
+
+    out = recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    flow = load_flow(out, REPO_ROOT)
+    assert "before=2" in logs
+    assert "after=1" in logs
+    assert [step.action for step in flow.steps] == ["goto", "extract"]
+    assert flow.steps[1].params.as_ == "list"  # type: ignore[attr-defined]
+
+
+def test_variable_panel_shows_ten_rows_without_clipping(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(url=FIXTURE.as_uri(), out=tmp_path / "vars-layout.yaml", headless=True)
+    recorder = Recorder(REPO_ROOT, env)
+    logs: list[str] = []
+
+    extract_ids = [
+        "hello",
+        "list",
+        "username",
+        "press-input",
+        "confirm-result",
+        "prompt-result",
+        "hover-log",
+        "press-log",
+        "page-key-log",
+        "save-btn",
+    ]
+    steps = []
+    for index, element_id in enumerate(extract_ids):
+        delay = 200 + index * 130
+        steps.append(
+            "setTimeout(() => {"
+            "document.querySelector('[data-sop-act=extract]').click();"
+            f"document.querySelector('#{element_id}').click();"
+            f"}}, {delay});"
+        )
+    autopilot = "\n".join(steps) + """
+    setTimeout(() => {
+      const rows = [...document.querySelectorAll('[data-sop-var]')];
+      const list = rows[0] && rows[0].parentElement;
+      const listRect = list.getBoundingClientRect();
+      const allVisible = rows.every((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.top >= listRect.top - 0.5 && rect.bottom <= listRect.bottom + 0.5;
+      });
+      const extractButton = document.querySelector('[data-sop-act=extract]');
+      console.log('tenRows=' + rows.length);
+      console.log('tenVisible=' + allVisible);
+      console.log('aboveButtons=' +
+        (rows[0].getBoundingClientRect().top < extractButton.getBoundingClientRect().top));
+      console.log('tenScrollable=' + (list.scrollHeight > list.clientHeight + 1));
+    }, 1500);
+    setTimeout(() => {
+      document.querySelector('[data-sop-act=extract]').click();
+      document.querySelector('#login-btn').click();
+    }, 1600);
+    setTimeout(() => {
+      const list = document.querySelector('[data-sop-var]').parentElement;
+      console.log('overflowRows=' + document.querySelectorAll('[data-sop-var]').length);
+      console.log('overflowScrollable=' + (list.scrollHeight > list.clientHeight + 1));
+      document.querySelector('[data-sop-act=stop]').click();
+    }, 1900);
+    """
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        page.on("console", lambda msg: logs.append(msg.text))
+        page.evaluate(autopilot)
+
+    recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    assert "tenRows=10" in logs
+    assert "tenVisible=true" in logs
+    assert "aboveButtons=true" in logs
+    assert "tenScrollable=false" in logs
+    assert "overflowRows=11" in logs
+    assert "overflowScrollable=true" in logs
+
+
 def test_extract_disabled_input_via_hover_confirm(
     tmp_path: Path, playwright_instance
 ) -> None:  # type: ignore[no-untyped-def]
