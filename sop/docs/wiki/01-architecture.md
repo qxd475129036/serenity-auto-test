@@ -177,7 +177,7 @@ runs/<时间戳>_<流程名>/
 
 ## 7. 已知边界
 
-- 录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot`，
+- 录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot / dialog`，
   更复杂操作需手写流程或 `run` 脚本。
 - 批量执行是串行，暂不支持并行。
 - `goto` 不会因 HTTP 4xx 直接失败（部分 SPA 深链接会返回 404），页面正确性用 `assert` 表达。

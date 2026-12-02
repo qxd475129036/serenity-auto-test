@@ -696,6 +696,86 @@ def test_async_disabled_button_adds_enabled_assert(
     assert flow.steps[2].params.state == "enabled"  # type: ignore[attr-defined]
 
 
+def test_record_dialog_decisions_become_dialog_steps(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(url=FIXTURE.as_uri(), out=tmp_path / "dialogs.yaml", headless=True)
+    calls: list[tuple[str, str, str]] = []
+
+    def decider(kind: str, message: str, default_value: str):
+        calls.append((kind, message, default_value))
+        if kind == "confirm":
+            return "dismiss", None
+        if kind == "prompt":
+            return "accept", "sop"
+        return "accept", None
+
+    recorder = Recorder(REPO_ROOT, env, dialog_decider=decider)
+    logs: list[str] = []
+    autopilot = """
+    setTimeout(() => document.querySelector('#alert-btn').click(), 200);
+    setTimeout(() => document.querySelector('#confirm-btn').click(), 500);
+    setTimeout(() => document.querySelector('#prompt-btn').click(), 800);
+    setTimeout(() => {
+      console.log('confirm=' + document.querySelector('#confirm-result').innerText);
+      console.log('prompt=' + document.querySelector('#prompt-result').innerText);
+      document.querySelector('[data-sop-act=stop]').click();
+    }, 1100);
+    """
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        page.on("console", lambda msg: logs.append(msg.text))
+        page.evaluate(autopilot)
+
+    out = recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    flow = load_flow(out, REPO_ROOT)
+
+    assert calls == [
+        ("alert", "hello alert", ""),
+        ("confirm", "please confirm delete", ""),
+        ("prompt", "enter your name", ""),
+    ]
+    assert "confirm=dismissed" in logs
+    assert "prompt=name:sop" in logs
+    assert [step.action for step in flow.steps] == ["goto", "dialog", "dialog", "dialog"]
+
+    alert, confirm, prompt = flow.steps[1:]
+    assert alert.params.target.testid == "alert"  # type: ignore[attr-defined]
+    assert alert.params.decision == "accept"  # type: ignore[attr-defined]
+    assert confirm.params.target.testid == "confirm"  # type: ignore[attr-defined]
+    assert confirm.params.decision == "dismiss"  # type: ignore[attr-defined]
+    assert confirm.params.prompt_text is None  # type: ignore[attr-defined]
+    assert prompt.params.target.testid == "prompt"  # type: ignore[attr-defined]
+    assert prompt.params.decision == "accept"  # type: ignore[attr-defined]
+    assert prompt.params.prompt_text == "sop"  # type: ignore[attr-defined]
+
+
+def test_choose_dialog_reads_terminal_decision(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    recorder = Recorder(REPO_ROOT, EnvConfig(name="dev"))
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert recorder._choose_dialog("confirm", "保存？", "") == ("accept", None)
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "c")
+    assert recorder._choose_dialog("confirm", "保存？", "") == ("dismiss", None)
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert recorder._choose_dialog("prompt", "姓名？", "默认值") == (
+        "accept",
+        "默认值",
+    )
+
+    monkeypatch.setattr("builtins.input", lambda prompt: "sop")
+    assert recorder._choose_dialog("prompt", "姓名？", "") == ("accept", "sop")
+
+    def eof(prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr("builtins.input", eof)
+    assert recorder._choose_dialog("alert", "提示", "") == ("dismiss", None)
+
+
 def test_template_url_uses_env_base() -> None:
     recorder = Recorder(REPO_ROOT, EnvConfig(name="dev", base_url="https://example.com"))
     assert (

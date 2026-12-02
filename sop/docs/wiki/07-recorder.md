@@ -81,13 +81,26 @@ class RecordOptions:
 - 同时生成一条 `fill`，值为 `{{变量名}}`，不依赖字面量反查，空值和短值也能正确录成变量；
 - 没有聚焦输入框时给出提示，不会写入页面上的任意元素。
 
-### 3.3 异步等待自动补齐
+### 3.3 浏览器原生对话框
+
+`page.on("dialog", recorder._on_dialog)` 接管 `alert / confirm / prompt`：录制器在终端询问「确定 / 取消」，prompt 可再输入确定时填写的文本。触发弹窗的点击步骤会被原地改写为 `dialog`，不再保留 `click`：
+
+```yaml
+- action: dialog
+  name: 处理 Confirm 的对话框
+  target: {testid: confirm}
+  decision: dismiss
+```
+
+prompt 选择确定时额外写入 `prompt_text`；非点击触发的弹窗仍会按用户选择处理，但无法生成可回放的 `dialog` 步骤，会给出告警。
+
+### 3.4 异步等待自动补齐
 
 `watchDisabled(el, target)` 在点击后轮询元素 `disabled` 状态：若观察到
 `disabled → enabled`，emit `async_ready`，录制器在对应 `click` 之后插入
 `assert state: enabled`。
 
-### 3.4 元素描述 `describe(el)`
+### 3.5 元素描述 `describe(el)`
 
 采集：`testid`、`role`（`inferRole`）、`name`（`accessibleName`）、`text`、`css`
 （`uniqueCss`）、`xpath`（`uniqueXpath`）、`fieldName`、`inputType`、`form`、`counts`、`scopes`。
@@ -178,11 +191,11 @@ goto 地址若等于 `env.base_url` 或以 `base_url/` 开头，写成 `{{env.ba
 
 ## 10. 已知边界
 
-录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot`。不支持：
+录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot / dialog`。不支持：
 
 - hover、拖拽、双击、右键、文件上传/下载；
 - 用 Enter 提交表单（页面会提示改为点击提交按钮）；
-- 多标签页、弹窗、浏览器原生对话框（dialog 会被自动 dismiss）；
+- 多标签页
 - 剪贴板内容读取/校验；
 - 循环、数据驱动、复杂嵌套容器（可录制后手工调整 `within`）；
 - 除「按钮 disabled → 恢复」外的任意异步结果自动等待（其余用 Alt+W 标记）。

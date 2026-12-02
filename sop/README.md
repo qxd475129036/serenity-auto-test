@@ -325,6 +325,19 @@ sop record http://localhost:8080 --env local --out flows/05_recorded.yaml
 - 相同定位会收敛到顶部 `locators:`，后续手工修改只需改一处
 - iframe 内的元素自动带 `frame`（优先用 iframe 的 `name`，没有 name 时用 URL）
 
+### 录制原生对话框
+
+遇到 `alert / confirm / prompt` 时，录制器会在终端询问「确定 / 取消」，prompt 还可填写确定时的输入值。触发弹窗的点击不会被记成 `click`，而是原地改写成一条 `dialog` 步骤：
+
+```yaml
+- action: dialog
+  name: 处理 Confirm 的对话框
+  target: {testid: confirm}
+  decision: dismiss          # accept / dismiss
+```
+
+prompt 选择确定时会额外写入 `prompt_text`。回放时严格按 `decision` 执行 accept 或 dismiss，prompt 按 `prompt_text` 填写。
+
 ### 录制器如何生成定位
 
 录制器不再只挑一条策略，而是把同一个元素的多种策略**一起写进 target**：
@@ -372,7 +385,7 @@ login-button:
 
 - hover、拖拽、双击、右键、文件上传 / 下载
 - 用 Enter 提交表单（页面会提示改为点击提交按钮）
-- 多标签页、弹窗和浏览器原生对话框
+- 多标签页
 - 剪贴板内容读取 / 校验
 - 循环和数据驱动；复杂的嵌套容器可以录制后手工调整 `within`
 - 任意异步结果的自动等待（目前只对"按钮 disabled → 恢复"这种模式自动补等待，其余请用 `Alt+W` 标记）
@@ -733,7 +746,7 @@ def run(step, ctx):        # 执行逻辑，返回 None
 
 ## 已知边界
 
-- 录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot`；更复杂的操作仍需手写流程或 `run` 脚本
+- 录制器覆盖 `click / fill / select / wait_for / extract / assert / screenshot / dialog`；更复杂的操作仍需手写流程或 `run` 脚本
 - 批量默认串行并复用 browser；`--workers N` 只并行标记了 `readonly: true` 且无 `requires` /
   `save_storage_state` 的流程，有副作用的流程始终串行
 - `goto` 默认对 4xx/5xx 只给黄色警告；需要严格校验时写 `expect_status: 200`

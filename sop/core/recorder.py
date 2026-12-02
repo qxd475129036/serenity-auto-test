@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import urlparse
 
 import yaml
@@ -501,16 +501,24 @@ class RecordOptions:
     headless: bool = False
 
 
+DialogDecision = tuple[Literal["accept", "dismiss"], str | None]
+# 参数依次为弹窗类型、消息、prompt 默认值；返回决定与 prompt 输入值。
+DialogDecider = Callable[[str, str, str], DialogDecision]
+
+
 class Recorder:
     def __init__(
         self,
         project_root: Path,
         env: EnvConfig,
         console: Console | None = None,
+        *,
+        dialog_decider: DialogDecider | None = None,
     ) -> None:
         self.project_root = project_root
         self.env = env
         self.console = console or Console()
+        self.dialog_decider = dialog_decider
         self.options: RecordOptions | None = None
         self.page_objects: PageObjectIndex | None = None
         self.builder: StepBuilder | None = None
@@ -523,6 +531,8 @@ class Recorder:
         self._variables: list[tuple[str, str]] = []
         self._async_seen: set[str] = set()
         self._goto_raw: str | None = None
+        # 最近一次点击步骤；若该点击随后触发原生弹窗，会原地改写成 dialog 步骤。
+        self._pending_click: tuple[dict[str, Any], str] | None = None
 
     # ---- 事件 ----
     def _warn(self, message: str) -> None:
@@ -553,6 +563,9 @@ class Recorder:
             return
 
         kind = payload.get("type")
+        if kind != "click":
+            # 弹窗必须紧跟触发它的点击；其他事件出现后不再回连旧点击。
+            self._pending_click = None
         if kind == "stop":
             self.done = True
             return
@@ -568,7 +581,10 @@ class Recorder:
         target = choose_target(descriptor)
 
         if kind == "click":
-            self.builder.add("click", name=f"点击 {descriptor.label()}", target=target)
+            step = self.builder.add(
+                "click", name=f"点击 {descriptor.label()}", target=target
+            )
+            self._pending_click = (step, descriptor.label())
         elif kind == "fill":
             raw_value = payload.get("value")
             text = "" if raw_value is None else str(raw_value)
@@ -676,6 +692,96 @@ class Recorder:
             if step.get("action") == "extract" and step.get("as") == name:
                 self.builder.steps.pop(index)
                 break
+
+    def _on_dialog(self, dialog: Any) -> None:
+        """录制时询问用户如何处理原生弹窗，并把决策写回触发它的点击步骤。"""
+        kind = str(getattr(dialog, "type", "") or "")
+        message = str(getattr(dialog, "message", "") or "")
+        default_value = str(getattr(dialog, "default_value", "") or "")
+        decision: Literal["accept", "dismiss"] = "dismiss"
+        prompt_text: str | None = None
+
+        if kind in {"alert", "confirm", "prompt"}:
+            try:
+                decision, prompt_text = self._choose_dialog(
+                    kind, message, default_value
+                )
+            except Exception as exc:  # noqa: BLE001 - 不能让弹窗处理拖垮录制
+                self._warn(f"处理浏览器弹窗失败，已取消: {exc}")
+        else:
+            self._warn(f"未支持的浏览器弹窗类型 {kind!r}，已取消")
+
+        if decision == "dismiss":
+            prompt_text = None
+        elif kind == "prompt" and prompt_text is None:
+            prompt_text = default_value
+
+        try:
+            if decision == "accept":
+                if kind == "prompt":
+                    dialog.accept(prompt_text)
+                else:
+                    dialog.accept()
+            else:
+                dialog.dismiss()
+        except PlaywrightError as exc:
+            self._warn(f"处理浏览器弹窗失败: {exc}")
+            return
+
+        if kind in {"alert", "confirm", "prompt"}:
+            self._attach_dialog_step(kind, decision, prompt_text)
+
+    def _choose_dialog(
+        self, kind: str, message: str, default_value: str
+    ) -> DialogDecision:
+        if self.dialog_decider is not None:
+            decision, prompt_text = self.dialog_decider(kind, message, default_value)
+            if decision not in {"accept", "dismiss"}:
+                raise ValueError(f"未知弹窗决策: {decision!r}")
+            return decision, prompt_text
+
+        self.console.line()
+        self.console.line(f"浏览器弹窗 [{kind}] {message}")
+        if kind == "prompt":
+            self.console.line(
+                f"输入确定时填写的文本（回车使用默认值 {default_value!r}，"
+                "输入 c 取消）"
+            )
+        else:
+            self.console.line("回车=确定，输入 c=取消")
+        try:
+            raw = input("> ")
+        except EOFError:
+            self._warn("终端不可交互，浏览器弹窗按取消处理")
+            return "dismiss", None
+        if raw.strip().lower() in {"c", "cancel", "取消"}:
+            return "dismiss", None
+        if kind == "prompt":
+            return "accept", raw if raw != "" else default_value
+        return "accept", None
+
+    def _attach_dialog_step(
+        self,
+        kind: str,
+        decision: Literal["accept", "dismiss"],
+        prompt_text: str | None,
+    ) -> None:
+        if self.builder is None:
+            return
+        pending, self._pending_click = self._pending_click, None
+        if pending is None:
+            self._warn(
+                f"浏览器弹窗（{kind}）不是由点击触发，未写入 dialog 步骤"
+            )
+            return
+        step, label = pending
+        if not any(item is step for item in self.builder.steps):
+            return
+        step["action"] = "dialog"
+        step["name"] = f"处理 {label} 的对话框" if label else "处理对话框"
+        step["decision"] = decision
+        if prompt_text is not None:
+            step["prompt_text"] = prompt_text
 
     def _known_variable(self, name: Any) -> str | None:
         if not isinstance(name, str) or not name:
@@ -800,13 +906,14 @@ class Recorder:
         page.add_init_script(
         build_init_script(self.env.browser.test_id_attribute, overlay=True)
     )
-        page.on("dialog", lambda dialog: dialog.dismiss())
+        page.on("dialog", self._on_dialog)
 
         self.console.header(f"sop record · {options.url} · {options.browser}")
         self.console.line(
             "在浏览器里正常操作；右下角浮层可截图/等待/断言/提取/结束，"
             "提取的变量会列在浮层按钮上方（最多完整显示 10 条，超出可滚动），"
             "点击可填入当前输入框，点 × 可删除；"
+            "遇到 alert/confirm/prompt 会在终端询问确定/取消；"
             "快捷键 Alt+S / Alt+W / Alt+A / Alt+X / Alt+E。"
         )
         self.console.line()
