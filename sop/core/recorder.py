@@ -925,6 +925,11 @@ _INIT_SCRIPT = r"""
   let lastClickAt = 0;
   const inputTimers = new WeakMap();
   const suppressedUntil = new WeakMap();
+  // 提取模式下用 elementFromPoint 取鼠标指向的元素，绕过 disabled 控件不派发 click 的限制
+  let mouseX = 0;
+  let mouseY = 0;
+  let highlightEl = null;
+  let highlightOrigOutline = '';
 
   const collapse = (value) => String(value || '').replace(/\s+/g, ' ').trim();
 
@@ -1403,23 +1408,73 @@ _INIT_SCRIPT = r"""
     toast('已填入 {{' + entry.name + '}}');
   }
 
+  // disabled / 被遮罩的控件不派发 click，改用 elementFromPoint 取鼠标指向的元素
+  function elementAtMouse() {
+    const el = document.elementFromPoint(mouseX, mouseY);
+    if (!(el instanceof Element)) return null;
+    if (el.closest('[' + OVERLAY + ']')) return null;
+    return el;
+  }
+
+  function clearHoverHighlight() {
+    if (highlightEl) {
+      try { highlightEl.style.outline = highlightOrigOutline; } catch (error) {}
+      highlightEl = null;
+    }
+  }
+
+  function updateHoverHighlight() {
+    if (mode !== 'extract') { clearHoverHighlight(); return; }
+    const el = elementAtMouse();
+    if (el === highlightEl) return;
+    clearHoverHighlight();
+    if (!el) return;
+    highlightOrigOutline = el.style.outline;
+    try { el.style.outline = '2px solid #f59e0b'; } catch (error) {}
+    highlightEl = el;
+  }
+
+  function doExtract(el) {
+    const target = describe(el);
+    const isForm = ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName);
+    const pending = emit('extract', target, {
+      value: isForm ? (el.value || '') : collapse(el.innerText).slice(0, 4000),
+      form: isForm
+    });
+    afterEmit(pending, refreshVariables);
+    clearHoverHighlight();
+  }
+
+  function confirmExtractHover() {
+    const el = elementAtMouse();
+    if (!el) {
+      toast('鼠标下方没有可提取的元素');
+      return;
+    }
+    takeMode();
+    doExtract(el);
+    toast('已提取变量');
+  }
+
   function setMode(next) {
+    clearHoverHighlight();
     mode = next;
     const labels = {
       assert: '下一次点击：断言文本',
       wait: '下一次点击：等待出现',
-      extract: '下一次点击：提取变量'
+      extract: '悬停目标后按 Alt+X 提取'
     };
     const hints = {
       assert: '请点击要断言的元素',
       wait: '请点击要等待的元素',
-      extract: '请点击要提取文本/值的元素'
+      extract: '鼠标移到目标上（禁用控件也可以），再按 Alt+X 提取；可点击元素也能直接点击'
     };
     if (overlayStatus) overlayStatus.textContent = labels[next] || '';
     toast(hints[next] || '');
   }
 
   function takeMode() {
+    clearHoverHighlight();
     const current = mode;
     mode = null;
     if (overlayStatus) overlayStatus.textContent = '已记录 ' + recorded + ' 个动作';
@@ -1556,11 +1611,7 @@ _INIT_SCRIPT = r"""
     } else if (current === 'wait') {
       emit('wait_for', target);
     } else if (current === 'extract') {
-      const pending = emit('extract', target, {
-        value: isForm ? (el.value || '') : collapse(el.innerText).slice(0, 4000),
-        form: isForm
-      });
-      afterEmit(pending, refreshVariables);
+      doExtract(el);
     } else {
       lastClickAt = Date.now();
       emit('click', target);
@@ -1610,6 +1661,13 @@ _INIT_SCRIPT = r"""
     if (el) lastEditable = el;
   }, true);
 
+  // 记录鼠标位置，供提取模式下 elementFromPoint 使用；disabled 控件上 mousemove 仍能收到
+  document.addEventListener('mousemove', (event) => {
+    mouseX = event.clientX;
+    mouseY = event.clientY;
+    if (mode === 'extract') updateHoverHighlight();
+  }, true);
+
   window.addEventListener('keydown', (event) => {
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.code === 'KeyS') {
@@ -1623,7 +1681,11 @@ _INIT_SCRIPT = r"""
       setMode('assert');
     } else if (event.code === 'KeyX') {
       event.preventDefault();
-      setMode('extract');
+      if (mode === 'extract') {
+        confirmExtractHover();
+      } else {
+        setMode('extract');
+      }
     } else if (event.code === 'KeyE') {
       event.preventDefault();
       emit('stop');

@@ -21,6 +21,7 @@ from core.recorder import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "page.html"
+DISABLED_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "disabled.html"
 
 
 def test_all_strategies_are_recorded_together() -> None:
@@ -489,6 +490,50 @@ def test_variable_panel_fills_focused_input(
     assert [step.action for step in flow.steps] == ["goto", "extract", "fill"]
     assert flow.steps[2].params.target.testid == "username"  # type: ignore[attr-defined]
     assert flow.steps[2].params.value == "{{hello}}"  # type: ignore[attr-defined]
+
+
+def test_extract_disabled_input_via_hover_confirm(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    """disabled 控件不派发 click，靠悬停 + 再按 Alt+X 用 elementFromPoint 提取。"""
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(
+        url=DISABLED_FIXTURE.as_uri(), out=tmp_path / "disabled.yaml", headless=True
+    )
+    recorder = Recorder(REPO_ROOT, env)
+    logs: list[str] = []
+
+    autopilot = """
+    const fireAlt = (code) => window.dispatchEvent(
+      new KeyboardEvent('keydown', { code, altKey: true, bubbles: true, cancelable: true })
+    );
+    setTimeout(() => fireAlt('KeyX'), 200);
+    setTimeout(() => {
+      const box = document.querySelector('#order-no').getBoundingClientRect();
+      document.dispatchEvent(new MouseEvent('mousemove', {
+        clientX: box.left + box.width / 2,
+        clientY: box.top + box.height / 2,
+        bubbles: true
+      }));
+    }, 400);
+    setTimeout(() => fireAlt('KeyX'), 650);
+    setTimeout(() => {
+      console.log('vars=' + document.querySelectorAll('[data-sop-var]').length);
+      document.querySelector('[data-sop-act=stop]').click();
+    }, 850);
+    """
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        page.on("console", lambda msg: logs.append(msg.text))
+        page.evaluate(autopilot)
+
+    out = recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    flow = load_flow(out, REPO_ROOT)
+    assert [step.action for step in flow.steps] == ["goto", "extract"]
+    extract_step = flow.steps[1]
+    assert extract_step.params.as_ == "order_no"  # type: ignore[attr-defined]
+    assert extract_step.params.attr == "value"  # type: ignore[attr-defined]
+    assert "vars=1" in logs
 
 
 def test_paste_value_auto_adds_extract(
