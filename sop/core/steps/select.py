@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from ..locator import Target
-from ._util import playwright_call, resolve_or_timeout
+from ._util import perform
 from .base import StepContext
 
 ACTION = "select"
@@ -27,22 +27,23 @@ class Params(BaseModel):
 
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
-    resolved = resolve_or_timeout(ctx, params.target)
     if params.value is not None:
-        playwright_call(
+        perform(
             "下拉选择",
-            lambda: resolved.first.select_option(
+            params.target,
+            ctx,
+            lambda resolved: resolved.first.select_option(
                 value=params.value, timeout=ctx.timeout_ms
             ),
-            ctx,
         )
         ctx.log(f"已选择 value={params.value}")
     else:
-        playwright_call(
+        perform(
             "下拉选择",
-            lambda: resolved.first.select_option(
+            params.target,
+            ctx,
+            lambda resolved: resolved.first.select_option(
                 label=params.label, timeout=ctx.timeout_ms
             ),
-            ctx,
         )
         ctx.log(f"已选择 label={params.label}")

@@ -101,7 +101,8 @@ sequenceDiagram
 
 - `Target` 同时表达 `testid / role / name / text / css / xpath`，运行时按固定优先级兜底，
   命中策略写入日志和报告。
-- 默认要求唯一命中：多命中抛 `StepAmbiguity`，必须显式 `first: true` 或 `index: N`。
+- 默认要求唯一命中：多命中时先继续尝试后续策略消歧，全部有歧义才抛 `StepAmbiguity`，
+  必须显式 `first: true` 或 `index: N` 才能取多个中的某个。
 - 支持 `frame`（iframe）与 `within`（容器作用域），并用 `_selector_problem` 在加载期
   提前发现明显 CSS/XPath 语法错误。
 

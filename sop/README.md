@@ -158,7 +158,7 @@ load_flow(YAML)  →  校验模板 / 定位 / 脚本文件  →  打开 browser 
 | 行为 | 说明 |
 | --- | --- |
 | 预算与重试 | 整场 `timeout` 为硬预算，每次重试前重算剩余时间；只对超时类错误重试，且仅限声明可重试的动作（`goto`/`wait_for`/`screenshot`/`extract` 默认可重试，其余默认不重试，避免重复提交/上传等副作用；可在步骤显式写 `retry_on_timeout: true` 覆盖） |
-| 定位兜底 | 同一 target 里的策略按 `testid → role/name → within → text → css → xpath` 依次尝试，命中策略记录在报告里 |
+| 定位兜底 | 同一 target 里的策略按 `testid → role/name → within → text → xpath → css` 依次尝试；某个策略命中多个元素时继续尝试后续策略，命中策略记录在报告里 |
 | 失败现场 | 当前视口 + 全页截图、`failure-NN-*.html`（DOM）、`console-NN-*.log`，全页超 1920×6000 自动等比缩小 |
 | 批量容错 | 逐条加载 / 执行，任一流程 YAML 坏或中途报错，其它继续执行并出一份总报告 |
 | 多标签 | `new_tab` 接管后后续步骤跟随新页面；`switch_tab` / `close_tab` 切换，只剩一个标签时 `close_tab` 保护 |
@@ -168,7 +168,7 @@ load_flow(YAML)  →  校验模板 / 定位 / 脚本文件  →  打开 browser 
 同一个 `target` 里可以同时写多个策略，运行时按固定优先级依次尝试，命中哪个会记录在报告的执行日志里。每个策略都可以叠加 `frame` / `within` 作用域：
 
 ```
-frame  →  within  →  testid  →  role + name  →  text  →  css  →  xpath
+frame  →  within  →  testid  →  role + name  →  text  →  xpath  →  css
 ```
 
 ```yaml
@@ -177,12 +177,19 @@ target:
   role: button               # 2. get_by_role + 可访问名称
   name: Login
   text: Login                # 3. 可见文本
-  css: "#login-button"       # 4. CSS
-  xpath: "//input[@id='login-button']"
+  xpath: "//input[@id='login-button']"   # 4. 显式 XPath
+  css: "#login-button"       # 5. CSS（兜底）
 ```
 
+`testid` / `role` 是自动化或可访问性提供的稳定锚点，始终排在最前；`xpath` 只会在
+作者显式书写时参与，优先级高于可能由录制器按 DOM 结构生成的 CSS。**不建议把 XPath
+放在 testid/role 之前**：手写 XPath 同样容易受层级调整影响，而 testid/role 更稳定。
+当一条 XPath 与 CSS 同时存在于 target 时，先试 XPath，失败再安全回退到 CSS。
+
 - `testid` 对应的 HTML 属性默认是 `data-testid`，可在 env 配置里用 `browser.test_id_attribute` 改成 `data-test` 等。
-- 默认要求定位唯一命中。多个元素匹配直接报"定位歧义"，不会静默点第一个；确实需要取第一个 / 第 N 个时显式声明：
+- 默认要求定位唯一命中，不会静默点第一个。多个元素匹配时**不会立刻终止**：会继续尝试后续策略，
+  由更精确的 `xpath` / `css` / `testid` 消歧；只有所有能命中的策略都有歧义时才报"定位歧义"。
+  确实需要取第一个 / 第 N 个时显式声明：
 
 ```yaml
 target:
@@ -191,7 +198,7 @@ target:
 ```
 
 - `extract` 的 `all: true` 是明确的多元素读取，不受歧义检查影响。
-- `first` / `index` 只作用于最终命中策略内部的多个元素；如果同一目标写了多个兜底策略，仍然按 testid → role → text → css → xpath 的顺序选第一个命中的策略。
+- `first` / `index` 只作用于最终命中策略内部的多个元素；如果同一目标写了多个兜底策略，仍然按 testid → role → text → xpath → css 的顺序选第一个唯一命中的策略。`index` 超过实际命中数时会继续等待，不会把唯一元素当成第 N 个。
 
 **iframe 与容器作用域**：后台页面常用 iframe 或表格行，这时可以先把查找范围切到 frame / 容器内：
 
@@ -209,7 +216,38 @@ target:
 - 报告里的"定位命中"会显示完整作用域，例如 `frame(css=#editor-frame) > testid`。
 - CSS/XPath 的括号、引号、`##` 等明显语法错误会在加载和 `--dry-run` 阶段直接报错；运行期才发现的非法选择器按确定性失败处理，不会重试。
 
-录制器挑选定位时与执行兜底顺序一致，但会主动加 `within` 缩小范围（详见"录制流程 → 录制器如何挑选定位"）。
+录制器会把多种策略一并写入 target，并主动加 `within` 缩小范围（详见"录制流程 → 录制器如何生成定位"）。
+
+### 异步渲染与 SPA 时序（Vue / React / jQuery）
+
+定位失败经常不是选择器写错，而是页面还没到业务就绪状态。sop 不依赖固定 `sleep`，
+也不等待全局 `networkidle`，而是用可观察的业务信号和元素状态来同步：
+
+```yaml
+steps:
+  - action: goto
+    url: "{{env.base_url}}/orders"
+    wait_until: domcontentloaded     # SPA 建议只等 DOM，别等所有资源
+  - action: wait_for
+    target: {testid: skeleton}       # 1. 骨架屏消失
+    state: hidden
+  - action: wait_for
+    target: {testid: order-table}    # 2. 关键区域可见
+    state: visible
+  - action: wait_for
+    target: {role: button, name: 提交}  # 3. 按钮从 disabled 恢复可用
+    state: enabled
+  - action: click
+    target: {role: button, name: 提交}
+```
+
+- `wait_for` 支持 `visible / hidden / attached / detached / enabled / disabled`，
+  分别对应「关键元素可见」「骨架屏消失」「已挂载」「已卸载」「按钮可用/禁用」。
+- 每次定位都要求唯一命中；某个策略命中多个元素时会继续尝试更精确的后备策略，
+  只有所有策略都有歧义才报错，避免点错元素。
+- 元素在点击/输入前被框架重渲染 `detached` 时，动作会重新定位并在步骤超时预算内重试，
+  日志会记录 `遇到元素重渲染，重新定位后重试`；确定性错误（如选择器非法）不会重试。
+- 所有等待都受步骤 `timeout` 约束，页面一直不就绪时会给出定位失败/超时，而不是无限挂起。
 
 ### 命令行参数（完整）
 
@@ -287,19 +325,40 @@ sop record http://localhost:8080 --env local --out flows/05_recorded.yaml
 - 相同定位会收敛到顶部 `locators:`，后续手工修改只需改一处
 - iframe 内的元素自动带 `frame`（优先用 iframe 的 `name`，没有 name 时用 URL）
 
-### 录制器如何挑选定位
+### 录制器如何生成定位
 
-优先级（从上到下依次尝试，命中哪个记录在 YAML 里）：
+录制器不再只挑一条策略，而是把同一个元素的多种策略**一起写进 target**：
 
 ```
-testid  →  role + name  →  within + role/name  →  text  →  within + text  →  css
+testid + role/name + text + xpath + css
 ```
 
-挑选策略：
+执行时按 `testid → role/name → text → xpath → css` 依次尝试，前一条未命中或歧义时再试下一条。
+例如录制的登录按钮会产出：
 
-- 多命中时先向上找最近 3 层内带 id / testid / 稳定 `data-*` 的容器，用 `within` 缩小范围，而不是直接掉到 `nth-of-type`
-- 高熵长串（密文、token、base64/hex）和 4 位以上纯数字不当作 text 定位；输出区域优先用稳定 id，如 `#encrypt-output`
-- CSS 兜底优先 id，其次稳定 `data-*`（如 `data-generate`、`data-copy`），最后才拼 `nth-of-type`
+```yaml
+login-button:
+  testid: login-button
+  role: button
+  name: Login
+  text: Login
+  xpath: "//*[@id='login-button']"
+  css: "#login-button"
+  exact: true
+```
+
+生成规则：
+
+- `testid`：元素带有配置的 test-id 属性（默认 `data-testid`，本项目为 `data-test`）
+- `role + name`：role 合法且可访问名称不是动态文本；`exact: true`
+- `text`：可见文本 ≤200 字符且不是动态文本；`exact: true`
+- `xpath`：优先唯一 id → 唯一稳定 `data-*` → 最近唯一祖先锚点下的相对路径 → 绝对路径
+- `css`：唯一 id → 唯一稳定 `data-*`（如 `data-generate`）→ 标签链 + `nth-of-type`
+- 语义策略全局有歧义、且没有唯一 testid 时，向上找最近 3 层内带 id / testid / 稳定 `data-*` 的容器作为 `within`
+- 高熵长串（密文、token、base64/hex）和非法 role 不会写入 target
+- 旧版单策略 target 和手写 target 完全兼容，执行逻辑不变
+
+录制器产出的 target 字段已经是多策略结构，后续手工删掉某条失效策略即可，不需要重新录制。
 - locator 名用「容器-语义」（如 `encrypt-result-box-button-复制`），不用截断的 CSS 路径
 
 ### 敏感输入如何处理
@@ -511,7 +570,7 @@ sop run flows/checkout.yaml --data data/users.csv
 | `hover` | `target` | 悬停元素，常用于展示菜单 / 提示 |
 | `check` | `target`、`checked` | 勾选 checkbox / radio；`checked: false` 为取消勾选 |
 | `dialog` | `target`、`decision`、`prompt_text`、`message_contains` | 触发并处理 alert / confirm / prompt；accept / dismiss，可断言消息内容 |
-| `wait_for` | `target`、`state` | `visible / hidden / attached / detached` |
+| `wait_for` | `target`、`state` | `visible / hidden / attached / detached / enabled / disabled` |
 | `assert` | `target` / `text` / `url_contains`、`state` | 断言失败不重试 |
 | `screenshot` | `name`、`full_page` | 显式截图，始终执行 |
 | `extract` | `target`、`as`、`attr`、`all`、`secret` | 结果写入模板变量；`secret: true` 会脱敏日志与报告 |
@@ -528,7 +587,7 @@ sop run flows/checkout.yaml --data data/users.csv
 命中哪个会记录在报告的执行日志里：
 
 ```
-testid  →  role + name  →  text  →  css  →  xpath
+testid  →  role + name  →  text  →  xpath  →  css
 ```
 
 ```yaml
@@ -537,15 +596,15 @@ target:
   role: button               # 2. get_by_role + 可访问名称
   name: Login
   text: Login                # 3. 可见文本
-  css: "#login-button"       # 4. CSS
-  xpath: "//input[@id='login-button']"
+  xpath: "//input[@id='login-button']"   # 4. 显式 XPath
+  css: "#login-button"       # 5. CSS
 ```
 
 `testid` 对应的 HTML 属性默认是 `data-testid`，可在 env 配置里用
 `browser.test_id_attribute` 改成 `data-test` 等。
 
-默认要求定位唯一命中。如果多个元素都匹配，会直接报“定位歧义”而不是静默点第一个；
-确实需要取第一个/第 N 个时显式声明：
+默认要求定位唯一命中，不会静默点第一个。如果多个元素都匹配，会继续尝试后续策略消歧；
+只有所有能命中的策略都有歧义时才报“定位歧义”。确实需要取第一个/第 N 个时显式声明：
 
 ```yaml
 target:
@@ -555,7 +614,7 @@ target:
 
 `extract` 的 `all: true` 是明确的多元素读取，不受歧义检查影响。
 注意：`first` / `index` 只作用于最终命中策略内部的多个元素；如果同一目标写了多个兜底策略，
-仍然按 testid → role → text → css → xpath 的顺序选第一个命中的策略。
+仍然按 testid → role → text → xpath → css 的顺序选第一个唯一命中的策略。
 
 ### iframe 与容器作用域
 

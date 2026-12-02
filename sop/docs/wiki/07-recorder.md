@@ -77,35 +77,39 @@ class RecordOptions:
 ### 3.4 元素描述 `describe(el)`
 
 采集：`testid`、`role`（`inferRole`）、`name`（`accessibleName`）、`text`、`css`
-（`uniqueCss`）、`fieldName`、`inputType`、`form`、`counts`、`scopes`。
-`uniqueCss` 优先 id，其次稳定 `data-*`，最后逐级拼 `nth-of-type`。
+（`uniqueCss`）、`xpath`（`uniqueXpath`）、`fieldName`、`inputType`、`form`、`counts`、`scopes`。
 
-## 4. 定位挑选（Python 侧）
+- `uniqueCss` 优先 id，其次稳定 `data-*`，最后逐级拼 `nth-of-type`。
+- `uniqueXpath` 优先唯一 id，其次唯一稳定 `data-*`，再尝试最近唯一祖先锚点下的相对路径，
+  最后退回绝对路径；同时用 `xpathCount` 记录命中数。
+
+## 4. 定位生成（Python 侧）
 
 ### `Descriptor`
 
-`Descriptor.from_payload` 把网页回传字段规整为 dataclass，包括 `scopes`（祖先容器候选）。
-
-### `candidate_targets(descriptor)`
-
-按以下优先级生成候选 `Target`：
-
-```
-testid
-→ role + name
-→ within + role/name
-→ text
-→ within + text
-→ css
-```
-
-- `role` 必须在 `ARIA_ROLES` 且 name 非动态文本。
-- `text` 非动态文本才可用。
-- iframe 内元素附加 `frame`（优先 `name`，否则 `url`）。
+`Descriptor.from_payload` 把网页回传字段规整为 dataclass，包括 `xpath` 与 `scopes`
+（祖先容器候选）。
 
 ### `choose_target(descriptor)`
 
-遍历候选，取**第一个 count 为 None 或 1** 的策略；都不唯一时退回最后一个（通常是 CSS）。
+**不再只挑一条策略**，而是把同一元素的多条策略合并成一个 `Target`：
+
+```
+testid + role/name + text + xpath + css（+ 可选 frame / within）
+```
+
+- `role` 必须在 `ARIA_ROLES` 且 name 非动态文本，否则丢弃 role/name。
+- `text` 非动态文本才写入。
+- `xpath`、`css` 存在即写入。
+- iframe 内元素附加 `frame`（优先 `name`，否则 `url`）。
+- 执行时由 `core/locator.py` 按 `testid → role/name → text → xpath → css` 逐条尝试，
+  未命中或歧义时继续下一条；旧版单策略 target 无需迁移。
+
+### `_scoped_within(descriptor, role_ok, text_ok)`
+
+仅当语义策略（role/name、text）在全局有歧义、且没有唯一 testid 时启用：
+从 `scopes` 中挑第一个能让 role 或 text 唯一命中的祖先容器，写入 `within`。
+这样既能缩小范围，又不会在 testid 已经稳定的情况下引入额外的容器解析风险。
 
 ### `is_dynamic_text(value)`
 

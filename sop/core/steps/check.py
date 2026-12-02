@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict
 
 from ..locator import Target
-from ._util import playwright_call, resolve_or_timeout
+from ._util import perform
 from .base import StepContext
 
 ACTION = "check"
@@ -21,14 +21,19 @@ class Params(BaseModel):
 
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
-    resolved = resolve_or_timeout(ctx, params.target)
     if params.checked:
-        playwright_call(
-            "勾选", lambda: resolved.first.check(timeout=ctx.timeout_ms), ctx
+        perform(
+            "勾选",
+            params.target,
+            ctx,
+            lambda resolved: resolved.first.check(timeout=ctx.timeout_ms),
         )
         ctx.log("已勾选")
     else:
-        playwright_call(
-            "取消勾选", lambda: resolved.first.uncheck(timeout=ctx.timeout_ms), ctx
+        perform(
+            "取消勾选",
+            params.target,
+            ctx,
+            lambda resolved: resolved.first.uncheck(timeout=ctx.timeout_ms),
         )
         ctx.log("已取消勾选")

@@ -2,9 +2,14 @@
 
 流程里不写裸选择器，而是给出一个定位描述对象，执行时按固定优先级尝试：
 
-    testid  ->  role + name  ->  text  ->  css  ->  xpath
+    testid  ->  role + name  ->  text  ->  xpath  ->  css
 
-第一个可见命中的策略即为本次实际使用的定位方式，会记录到日志与报告里，
+testid / role 是专为自动化或可访问性提供的稳定锚点，排在最前；text 直接对应用户可见
+文案；xpath 只会在作者显式书写时参与，优先级高于可能由录制器按 DOM 结构生成的 css。
+某个策略命中多个元素时不会立刻判失败，而是继续尝试后续策略，只有在所有能命中的
+策略都有歧义时才报错——这样一条过宽或过期的策略不会拖垮整条兜底链。
+
+第一个唯一可见命中的策略即为本次实际使用的定位方式，会记录到日志与报告里，
 方便后续知道该删哪条兜底。
 """
 
@@ -333,6 +338,13 @@ def _is_selector_error(exc: PlaywrightError) -> bool:
     return any(marker in message for marker in _SELECTOR_ERROR_MARKERS)
 
 
+def _describe_tried(tried: dict[str, int]) -> str:
+    """把本轮尝试过的策略与命中数拼进超时信息，方便定位是哪条兜底失效。"""
+    if not tried:
+        return "无"
+    return ", ".join(f"{name}({count})" for name, count in tried.items())
+
+
 def _candidates(root: Root, target: Target) -> Iterator[tuple[str, Locator]]:
     if target.testid:
         yield "testid", root.get_by_test_id(target.testid)
@@ -341,10 +353,10 @@ def _candidates(root: Root, target: Target) -> Iterator[tuple[str, Locator]]:
         yield "role", root.get_by_role(target.role, exact=target.exact, **kwargs)
     if target.text:
         yield "text", root.get_by_text(target.text, exact=target.exact)
-    if target.css:
-        yield "css", root.locator(target.css)
     if target.xpath:
         yield "xpath", root.locator(f"xpath={target.xpath}")
+    if target.css:
+        yield "css", root.locator(target.css)
 
 
 def _resolve_in_root(
@@ -357,56 +369,71 @@ def _resolve_in_root(
     state: str = "visible",
     multiple: bool = False,
 ) -> Resolved:
-    tried: list[str] = []
+    tried: dict[str, int] = {}
 
     while True:
+        # 本轮中命中了多个元素、需要 lower-priority 策略来消歧的策略
+        ambiguous: list[tuple[str, int]] = []
+        # 有元素命中但还没达到目标状态，说明页面仍在渲染，先别急着判歧义
+        pending = False
+
         for strategy, locator in _candidates(root, target):
-            if strategy not in tried:
-                tried.append(strategy)
             try:
                 count = locator.count()
-                if count == 0:
-                    continue
-
-                if count > 1:
-                    if target.index is not None:
-                        if count < target.index:
-                            continue
-                        chosen = locator.nth(target.index - 1)
-                    elif target.first:
-                        chosen = locator.first
-                    elif multiple:
-                        chosen = locator
-                    else:
-                        raise StepAmbiguity(
-                            f"定位歧义: {target.describe()} 命中 {count} 个元素；"
-                            "请用 first: true 或 index: N 明确选择"
-                        )
-                else:
-                    chosen = locator
-
-                if state == "attached":
-                    return Resolved(strategy, chosen)
-                remaining_ms = max(int((deadline - time.monotonic()) * 1000), 200)
-                chosen.first.wait_for(
-                    state=state, timeout=min(300, remaining_ms)
-                )
-                return Resolved(strategy, chosen)
-            except StepAmbiguity:
-                raise
-            except PlaywrightTimeoutError:
-                continue
             except PlaywrightError as exc:
                 if _is_selector_error(exc):
                     raise LocatorInvalid(
                         f"选择器非法: {target.describe()}；{str(exc).splitlines()[0]}"
                     ) from exc
                 continue
+            tried[strategy] = count
+            if count == 0:
+                continue
+
+            if target.index is not None:
+                if count < target.index:
+                    continue
+                chosen = locator.nth(target.index - 1)
+            elif count > 1:
+                if target.first:
+                    chosen = locator.first
+                elif multiple:
+                    chosen = locator
+                else:
+                    # 不要把歧义当成终止条件：继续尝试更精确的后备策略
+                    ambiguous.append((strategy, count))
+                    continue
+            else:
+                chosen = locator
+
+            if state == "attached":
+                return Resolved(strategy, chosen)
+            remaining_ms = max(int((deadline - time.monotonic()) * 1000), 200)
+            try:
+                chosen.first.wait_for(state=state, timeout=min(300, remaining_ms))
+            except PlaywrightTimeoutError:
+                pending = True
+                continue
+            except PlaywrightError:
+                continue
+            return Resolved(strategy, chosen)
+
+        if ambiguous and not pending:
+            strategy, count = ambiguous[0]
+            detail = ""
+            if len(ambiguous) > 1:
+                detail = "（" + "、".join(
+                    f"{name}={hits}" for name, hits in ambiguous
+                ) + "）"
+            raise StepAmbiguity(
+                f"定位歧义: {target.describe()} 命中 {count} 个元素{detail}；"
+                "请用 first: true 或 index: N 明确选择"
+            )
 
         if time.monotonic() >= deadline:
             raise LocatorTimeout(
                 f"定位失败（{timeout_ms / 1000:.1f}s）: {target.describe()}"
-                f"；已尝试策略: {', '.join(tried)}"
+                f"；已尝试策略: {_describe_tried(tried)}"
             )
         time.sleep(0.1)
 

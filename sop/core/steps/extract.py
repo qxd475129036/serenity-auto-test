@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..errors import StepFailure
 from ..locator import Locator, Target
-from ._util import resolve_or_timeout, short
+from ._util import perform, short
 from .base import StepContext
 
 ACTION = "extract"
@@ -54,14 +54,23 @@ def _read_all(locator: Locator, params: Params) -> list[Any]:
 
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
-    resolved = resolve_or_timeout(
-        ctx, params.target, state="attached", multiple=params.all
-    )
-    try:
+
+    def read(resolved) -> Any:  # type: ignore[no-untyped-def]
         if params.all:
-            value: Any = _read_all(resolved.locator, params)
-        else:
-            value = _read_one(resolved.first, params)
+            return _read_all(resolved.locator, params)
+        return _read_one(resolved.first, params)
+
+    try:
+        value: Any = perform(
+            "提取",
+            params.target,
+            ctx,
+            read,
+            state="attached",
+            multiple=params.all,
+        )
+    except StepFailure:
+        raise
     except Exception as exc:
         raise StepFailure(f"提取失败: {exc}") from exc
 

@@ -70,6 +70,7 @@ class Descriptor:
     name: str | None = None
     text: str | None = None
     css: str | None = None
+    xpath: str | None = None
     field_name: str | None = None
     input_type: str | None = None
     frame_name: str | None = None
@@ -118,6 +119,7 @@ class Descriptor:
             name=text("name", 80),
             text=text("text", 200),
             css=text("css", 2000),
+            xpath=text("xpath", 2000),
             field_name=text("fieldName", 80),
             input_type=text("inputType", 20),
             frame_name=text("frameName", 200),
@@ -138,6 +140,8 @@ class Descriptor:
         if self.css:
             hint = _selector_hint(self.css)
             return hint if len(hint) <= 40 else "元素"
+        if self.xpath:
+            return "xpath-" + hashlib.md5(self.xpath.encode("utf-8")).hexdigest()[:8]
         return "元素"
 
 
@@ -151,84 +155,83 @@ def _frame_spec(descriptor: Descriptor) -> FrameSpec | None:
     return None
 
 
-@dataclass
-class Candidate:
-    target: Target
-    count: int | None
+def _scoped_within(
+    descriptor: Descriptor, role_ok: bool, text_ok: bool
+) -> Target | None:
+    """语义策略全局有歧义时，挑一个能让它们唯一命中的祖先作为 within。"""
+    if descriptor.testid and descriptor.counts.get("testid") in (None, 1):
+        return None
 
+    counts: list[int | None] = []
+    if role_ok:
+        counts.append(descriptor.counts.get("role"))
+    if text_ok:
+        counts.append(descriptor.counts.get("text"))
+    if not counts:
+        return None
+    if any(count == 1 for count in counts):
+        return None
 
-def candidate_targets(descriptor: Descriptor) -> list[Candidate]:
-    """按 testid → role/name → within+role/name → text → within+text → css 生成候选。"""
-    frame = _frame_spec(descriptor)
-    candidates: list[Candidate] = []
-
-    def add(count: int | None, within: Target | None = None, **kwargs: Any) -> None:
-        try:
-            target = Target(**kwargs)
-        except ValidationError:
-            return
-        updates: dict[str, Any] = {}
-        if within is not None:
-            updates["within"] = within
-        if frame is not None:
-            updates["frame"] = frame
-        if updates:
-            target = target.model_copy(update=updates)
-        candidates.append(Candidate(target, count))
-
-    scopes: list[tuple[Target, dict[str, int]]] = []
     for scope in descriptor.scopes:
-        try:
-            scopes.append((Target.model_validate(scope["target"]), scope["counts"]))
-        except (ValidationError, KeyError):
+        raw_target = scope.get("target")
+        scope_counts = scope.get("counts")
+        if not isinstance(raw_target, dict) or not isinstance(scope_counts, dict):
             continue
+        try:
+            target = Target.model_validate(raw_target)
+        except ValidationError:
+            continue
+        if (role_ok and scope_counts.get("role") == 1) or (
+            text_ok and scope_counts.get("text") == 1
+        ):
+            return target
+    return None
 
-    if descriptor.testid:
-        add(descriptor.counts.get("testid"), testid=descriptor.testid)
 
+def choose_target(descriptor: Descriptor) -> Target:
+    """把同一元素的多条定位策略合并进一个 Target，执行时按优先级兜底。
+
+    不再在录制期只挑一条策略：testid / role+name / text / xpath / css 会一起写入，
+    执行器先试高优先级策略，未命中或歧义时再试下一条；旧版单策略 target 仍可直接执行。
+    """
     name = descriptor.name
-    role_ok = (
+    role_ok = bool(
         descriptor.role
         and name
         and descriptor.role in ARIA_ROLES
         and not is_dynamic_text(name)
     )
-    if role_ok:
-        add(descriptor.counts.get("role"), role=descriptor.role, name=name, exact=True)
-        for scope, counts in scopes:
-            add(
-                counts.get("role"),
-                within=scope,
-                role=descriptor.role,
-                name=name,
-                exact=True,
-            )
-
     text_ok = bool(descriptor.text and not is_dynamic_text(descriptor.text))
+
+    fields: dict[str, Any] = {}
+    if descriptor.testid:
+        fields["testid"] = descriptor.testid
+    if role_ok:
+        fields["role"] = descriptor.role
+        fields["name"] = name
     if text_ok:
-        add(descriptor.counts.get("text"), text=descriptor.text, exact=True)
-        for scope, counts in scopes:
-            add(
-                counts.get("text"),
-                within=scope,
-                text=descriptor.text,
-                exact=True,
-            )
-
+        fields["text"] = descriptor.text
+    if descriptor.xpath:
+        fields["xpath"] = descriptor.xpath
     if descriptor.css:
-        add(descriptor.counts.get("css", 1), css=descriptor.css)
-    return candidates
+        fields["css"] = descriptor.css
 
-
-def choose_target(descriptor: Descriptor) -> Target:
-    """挑选第一个在录制时唯一命中的策略；都不唯一时退回 CSS。"""
-    candidates = candidate_targets(descriptor)
-    if not candidates:
+    if not fields:
         raise FlowError(f"无法为元素生成定位描述: {descriptor}")
-    for candidate in candidates:
-        if candidate.count is None or candidate.count == 1:
-            return candidate.target
-    return candidates[-1].target
+    if role_ok or text_ok:
+        fields["exact"] = True
+
+    within = _scoped_within(descriptor, role_ok, text_ok)
+    if within is not None:
+        fields["within"] = within
+    frame = _frame_spec(descriptor)
+    if frame is not None:
+        fields["frame"] = frame
+
+    try:
+        return Target(**fields)
+    except ValidationError as exc:
+        raise FlowError(f"无法为元素生成定位描述: {descriptor}（{exc}）") from exc
 
 
 def target_key(target: Target) -> str:
@@ -356,6 +359,10 @@ class StepBuilder:
             return target.text
         if target.css:
             return _selector_hint(target.css)
+        if target.xpath:
+            return "xpath-" + hashlib.md5(
+                target.xpath.encode("utf-8")
+            ).hexdigest()[:8]
         return "target"
 
     def add_after_click(self, target: Target, step: dict[str, Any]) -> None:
@@ -934,7 +941,7 @@ _INIT_SCRIPT = r"""
     'data-id', 'data-key', 'data-name', 'data-type'
   ];
 
-  function stableAttr(el) {
+  function stableAttrPairs(el) {
     const names = [];
     for (const name of PREFERRED_DATA) {
       if (el.hasAttribute(name)) names.push(name);
@@ -945,9 +952,17 @@ _INIT_SCRIPT = r"""
         names.push(attr.name);
       }
     }
+    const pairs = [];
     for (const name of names) {
       const value = collapse(el.getAttribute(name));
       if (!value || value.length > 80 || isDynamicValue(value)) continue;
+      pairs.push([name, value]);
+    }
+    return pairs;
+  }
+
+  function stableAttr(el) {
+    for (const [name, value] of stableAttrPairs(el)) {
       const selector = el.tagName.toLowerCase() + attrSelector(name, value);
       try {
         if (document.querySelectorAll(selector).length === 1) return selector;
@@ -1056,6 +1071,79 @@ _INIT_SCRIPT = r"""
     return parts.join(' > ');
   }
 
+  function xpathLiteral(value) {
+    const text = String(value);
+    if (!text.includes("'")) return "'" + text + "'";
+    if (!text.includes('"')) return '"' + text + '"';
+    const parts = text.split("'");
+    const pieces = [];
+    for (let index = 0; index < parts.length; index += 1) {
+      if (index > 0) pieces.push('"\'"');
+      if (parts[index]) pieces.push("'" + parts[index] + "'");
+    }
+    return 'concat(' + pieces.join(', ') + ')';
+  }
+
+  function xpathCount(expression) {
+    try {
+      return document.evaluate(
+        expression, document, null,
+        XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null
+      ).snapshotLength;
+    } catch (error) {
+      return -1;
+    }
+  }
+
+  function xpathForId(value) {
+    return '//*[@id=' + xpathLiteral(value) + ']';
+  }
+
+  function relativeXpath(node, stop) {
+    const parts = [];
+    let current = node;
+    while (current && current.nodeType === 1 && current !== stop) {
+      let part = current.tagName.toLowerCase();
+      const parent = current.parentElement;
+      if (parent) {
+        const same = Array.from(parent.children).filter(
+          (item) => item.tagName === current.tagName
+        );
+        if (same.length > 1) part += '[' + (same.indexOf(current) + 1) + ']';
+      }
+      parts.unshift(part);
+      current = parent;
+    }
+    return parts.join('/');
+  }
+
+  function uniqueXpath(el) {
+    if (el.id) {
+      const byId = xpathForId(el.id);
+      if (xpathCount(byId) === 1) return byId;
+    }
+    const tag = el.tagName.toLowerCase();
+    for (const [name, value] of stableAttrPairs(el)) {
+      const byAttr = '//' + tag + '[@' + name + '=' + xpathLiteral(value) + ']';
+      if (xpathCount(byAttr) === 1) return byAttr;
+    }
+    // 优先锚定到最近的唯一祖先，避免整条绝对路径因上层结构变化而失效。
+    let node = el.parentElement;
+    while (node && node.nodeType === 1) {
+      if (node.id) {
+        const anchor = xpathForId(node.id);
+        if (xpathCount(anchor) === 1) {
+          const relative = relativeXpath(el, node);
+          const candidate = anchor + '/' + relative;
+          if (xpathCount(candidate) === 1) return candidate;
+        }
+      }
+      node = node.parentElement;
+    }
+    const absolute = '/' + relativeXpath(el, null);
+    return xpathCount(absolute) === 1 ? absolute : null;
+  }
+
   function stableScope(node) {
     const testid = collapse(node.getAttribute(ATTR));
     if (testid) {
@@ -1120,6 +1208,7 @@ _INIT_SCRIPT = r"""
     const rawText = collapse(el.innerText);
     const text = rawText && rawText.length <= 200 && !isDynamicValue(rawText) ? rawText : '';
     const css = uniqueCss(el);
+    const xpath = uniqueXpath(el);
     const counts = {};
     if (testid) {
       try { counts.testid = document.querySelectorAll(attrSelector(ATTR, testid)).length; } catch (error) {}
@@ -1127,12 +1216,14 @@ _INIT_SCRIPT = r"""
     if (role && name && !isDynamicValue(name)) counts.role = countRoleName(role, name);
     if (text) counts.text = countText(text);
     if (css) counts.css = 1;
+    if (xpath) counts.xpath = xpathCount(xpath);
     return {
       testid: testid || null,
       role: role || null,
       name: name || null,
       text: text || null,
       css: css || null,
+      xpath: xpath || null,
       fieldName: el.id || el.getAttribute('name') || null,
       inputType: (el.getAttribute('type') || '').toLowerCase() || null,
       form: ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName),

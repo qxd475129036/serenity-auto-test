@@ -83,7 +83,7 @@
 
 单元 + 无头端到端：
 
-- 定位挑选：testid 唯一、role→text→css 回退、frame 附加、动态文本拒绝、within 优先。
+- 定位生成：多策略合并（testid/role/text/xpath/css）、frame 附加、动态文本拒绝、within 收窄。
 - 连续 fill 合并。
 - 敏感值 → env 占位符；字段级占位符 + 告警；非敏感保持字面量。
 - extract 后粘贴引用变量；断言输入值；异步 disabled→enabled 自动补 assert。

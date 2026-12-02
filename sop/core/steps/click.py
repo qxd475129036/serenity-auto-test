@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..locator import Target
-from ._util import playwright_call, resolve_or_timeout
+from ._util import perform
 from .base import StepContext
 
 ACTION = "click"
@@ -24,14 +24,14 @@ class Params(BaseModel):
 
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
-    resolved = resolve_or_timeout(ctx, params.target)
-    playwright_call(
+    perform(
         "点击",
-        lambda: resolved.first.click(
+        params.target,
+        ctx,
+        lambda resolved: resolved.first.click(
             button=params.button,
             click_count=params.click_count,
             timeout=ctx.timeout_ms,
         ),
-        ctx,
     )
     ctx.log("点击完成")

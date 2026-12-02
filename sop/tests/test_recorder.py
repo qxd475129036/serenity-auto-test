@@ -23,18 +23,42 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "page.html"
 
 
-def test_choose_testid_when_unique() -> None:
+def test_all_strategies_are_recorded_together() -> None:
     descriptor = Descriptor(
         testid="save",
         role="button",
         name="Save",
         text="Save",
         css="#save-btn",
-        counts={"testid": 1, "role": 1, "text": 1, "css": 1},
+        xpath="//*[@id='save-btn']",
+        counts={"testid": 1, "role": 1, "text": 1, "css": 1, "xpath": 1},
     )
     target = choose_target(descriptor)
     assert target.testid == "save"
-    assert target.css is None
+    assert target.role == "button"
+    assert target.name == "Save"
+    assert target.text == "Save"
+    assert target.xpath == "//*[@id='save-btn']"
+    assert target.css == "#save-btn"
+    assert target.exact is True
+
+
+def test_invalid_role_and_dynamic_text_are_dropped() -> None:
+    descriptor = Descriptor(
+        testid="save",
+        role="not-a-role",
+        name="Save",
+        text="6Qn29UnXhpcFKW7qx+sD7c39WGdQyi62UXaXrIrWKeSb6XDICGQZ21swqdxCLMr8",
+        css="#save-btn",
+        xpath="//*[@id='save-btn']",
+        counts={"testid": 1, "css": 1, "xpath": 1},
+    )
+    target = choose_target(descriptor)
+    assert target.role is None
+    assert target.name is None
+    assert target.text is None
+    assert target.css == "#save-btn"
+    assert target.xpath == "//*[@id='save-btn']"
 
 
 def test_fall_back_to_role_then_text_then_css() -> None:
@@ -375,10 +399,25 @@ def test_record_session_end_to_end(tmp_path: Path, playwright_instance) -> None:
         "assert",
         "screenshot",
     ]
-    assert flow.steps[1].params.target.testid == "save"  # type: ignore[attr-defined]
-    assert flow.steps[2].params.target.testid == "username"  # type: ignore[attr-defined]
+    save = flow.steps[1].params.target  # type: ignore[attr-defined]
+    assert save.testid == "save"
+    assert save.role == "button"
+    assert save.name == "Save"
+    assert save.text == "Save"
+    assert save.css == "#save-btn"
+    assert save.xpath is not None
+    assert save.exact is True
+
+    username = flow.steps[2].params.target  # type: ignore[attr-defined]
+    assert username.testid == "username"
+    assert username.css == "#username"
+    assert username.xpath is not None
     assert flow.steps[2].params.value == "typed-user"  # type: ignore[attr-defined]
-    assert flow.steps[3].params.text == "Hello World"  # type: ignore[attr-defined]
+
+    hello = flow.steps[3].params.target  # type: ignore[attr-defined]
+    assert hello.text == "Hello World"
+    assert hello.css == "#hello"
+    assert hello.xpath is not None
     assert validate_flow(flow, REPO_ROOT) == []
     assert recorder.validation_ok is True
 

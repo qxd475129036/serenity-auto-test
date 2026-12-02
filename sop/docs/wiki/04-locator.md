@@ -69,10 +69,14 @@ frame: {url: "*editor.html"}      # URL 通配符（fnmatch）
 `_candidates(root, target)` 按顺序生成候选：
 
 ```
-testid  →  role(+name)  →  text  →  css  →  xpath
+testid  →  role(+name)  →  text  →  xpath  →  css
 ```
 
-`_resolve_in_root` 在超时内**循环遍历所有候选策略**，返回第一个命中的。命中记录为
+`testid` / `role` 是自动化或可访问性提供的稳定锚点，始终排在最前；`xpath` 只在作者
+显式书写时参与，优先级高于可能由录制器按 DOM 结构生成的 CSS。不建议把 XPath 放在
+testid/role 之前——手写 XPath 同样容易受层级调整影响。
+
+`_resolve_in_root` 在超时内**循环遍历所有候选策略**，返回第一个唯一命中的。命中记录为
 `Resolved(strategy, locator)`；若有 frame/within，`resolve` 会在 strategy 前追加作用域前缀，
 例如 `frame(css=#editor-frame) > testid`。
 
@@ -101,12 +105,30 @@ class Resolved:
 
 - `count == 0`：继续下一个策略。
 - `count > 1`：
-  - `index` 设置了且 `count >= index` → `nth(index-1)`。
+  - `index` 设置了且 `count >= index` → `nth(index-1)`；`index` 超过命中数时视为本轮未命中，继续等待。
   - `first` → `.first`。
   - `multiple=True` → 返回整个 locator。
-  - 否则抛 `StepAmbiguity("定位歧义: ... 命中 N 个元素；请用 first: true 或 index: N 明确选择")`。
+  - 否则**先记下歧义并继续尝试后续策略**，由更精确的策略（如 xpath/css/testid）消歧。
+- 只有当所有能命中的策略都有歧义、且没有正在等待可见性的候选时，才抛
+  `StepAmbiguity("定位歧义: ... 命中 N 个元素（testid=3、text=5）；请用 first: true 或 index: N 明确选择")`。
 
-歧义是确定性错误，不重试。
+歧义是确定性错误，不重试。这样一条过宽或过期的策略（例如旧 testid 命中多个隐藏弹窗元素）
+不会拖垮整条兜底链，后续精确策略仍有机会命中。
+
+## 3.1 异步渲染时序
+
+`_resolve_in_root` 用 `time.sleep(0.1)` 作为轮询间隔（不是固定等待），在步骤超时预算内
+反复检查所有策略，因此 Vue/React/jQuery 异步渲染出的元素会被自动捕获，不依赖
+`networkidle`。
+
+动作层通过 `core.steps._util.perform` 执行交互：
+
+1. 每次尝试都重新 `resolve`，拿到最新节点；
+2. 动作抛出 `Element is detached` / `execution context was destroyed` 等瞬态错误时，
+   在剩余预算内重新定位并重试；
+3. 确定性错误（选择器非法、strict mode violation 等）不重试。
+
+`wait_for` 额外支持 `enabled / disabled`，用于等待按钮从 disabled 恢复为可用。
 
 ### `count_matches(page, target, timeout_ms=500) -> int`
 
@@ -141,7 +163,7 @@ class Resolved:
 
 `ARIA_ROLES` 是 Playwright 支持的 ARIA role 白名单，用于：
 - `Target` 校验 `role` 拼写；
-- 录制器 `candidate_targets` 判断 role/name 策略是否可用。
+- 录制器 `choose_target` 判断 role/name 策略是否可用。
 
 ## 7. 与动作层的关系
 

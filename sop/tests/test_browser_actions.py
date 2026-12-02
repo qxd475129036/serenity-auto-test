@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Page
 from pydantic import ValidationError
 
@@ -13,10 +14,20 @@ from core.console import Console
 from core.engine import BrowserSession, FlowRunner, RunOptions
 from core.errors import StepAssertion, StepFailure, StepTimeout
 from core.evidence import Evidence
+from core.locator import Target
 from core.models import Flow
 from core.redact import Redactor
-from core.steps import close_tab, dialog, hover, new_tab, press, switch_tab
+from core.steps import (
+    close_tab,
+    dialog,
+    hover,
+    new_tab,
+    press,
+    switch_tab,
+    wait_for,
+)
 from core.steps import check as check_step
+from core.steps._util import perform
 from core.steps.base import StepContext
 from core.template import TemplateContext
 
@@ -279,3 +290,76 @@ def test_engine_failure_evidence_uses_current_page(
     assert failed.failure.html_path is not None
     # 失败现场应采集自新标签页而不是原页面
     assert "Tab Page" in failed.failure.html_excerpt
+
+
+# ---- 异步渲染时序：等待业务就绪 + 重渲染重试 ----
+
+
+def test_wait_for_enabled_waits_for_button_ready(
+    page: Page, tmp_path: Path
+) -> None:
+    """按钮先 disabled、稍后恢复可用时，wait_for enabled 应等到真正可用。"""
+    page.evaluate(
+        """() => {
+          const button = document.querySelector('#save-btn');
+          button.disabled = true;
+          setTimeout(() => { button.disabled = false; }, 200);
+        }"""
+    )
+    step = _step(
+        "wait_for", target={"testid": "save"}, state="enabled"
+    )
+    ctx = _context(page, step, tmp_path)
+    wait_for.run(step, ctx)
+    assert page.locator("#save-btn").is_enabled()
+
+
+def test_wait_for_enabled_times_out_when_never_ready(
+    page: Page, tmp_path: Path
+) -> None:
+    page.evaluate(
+        "() => { document.querySelector('#save-btn').disabled = true; }"
+    )
+    step = _step("wait_for", target={"testid": "save"}, state="enabled")
+    ctx = _context(page, step, tmp_path, timeout_ms=500)
+    with pytest.raises(StepTimeout):
+        wait_for.run(step, ctx)
+
+
+def test_perform_reresolves_after_element_detached(
+    page: Page, tmp_path: Path
+) -> None:
+    """框架重渲染导致节点 detached 时，应重新定位并在同一预算内重试。"""
+    ctx = _context(
+        page, _step("click", target={"testid": "save"}), tmp_path
+    )
+    calls = {"count": 0}
+
+    def action(resolved):  # type: ignore[no-untyped-def]
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise PlaywrightError("Element is detached from DOM")
+        return resolved.first.inner_text()
+
+    value = perform("点击", Target(testid="save"), ctx, action)
+    assert value == "Save"
+    assert calls["count"] == 2
+    # 第二次是重新解析得到的定位，而不是复用旧节点
+    assert len(ctx.strategies) == 2
+
+
+def test_perform_does_not_retry_deterministic_errors(
+    page: Page, tmp_path: Path
+) -> None:
+    ctx = _context(
+        page, _step("click", target={"testid": "save"}), tmp_path
+    )
+    calls = {"count": 0}
+
+    def action(resolved):  # type: ignore[no-untyped-def]
+        calls["count"] += 1
+        raise PlaywrightError("strict mode violation: resolved to 2 elements")
+
+    with pytest.raises(StepFailure):
+        perform("点击", Target(testid="save"), ctx, action)
+    assert calls["count"] == 1

@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict
 
 from ..locator import Target
-from ._util import playwright_call, resolve_or_timeout
+from ._util import perform
 from .base import StepContext
 
 ACTION = "hover"
@@ -20,8 +20,10 @@ class Params(BaseModel):
 
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
-    resolved = resolve_or_timeout(ctx, params.target)
-    playwright_call(
-        "悬停", lambda: resolved.first.hover(timeout=ctx.timeout_ms), ctx
+    perform(
+        "悬停",
+        params.target,
+        ctx,
+        lambda resolved: resolved.first.hover(timeout=ctx.timeout_ms),
     )
     ctx.log("悬停完成")

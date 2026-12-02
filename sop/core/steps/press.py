@@ -3,7 +3,7 @@ from __future__ import annotations
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..locator import Target
-from ._util import playwright_call, resolve_or_timeout
+from ._util import perform, playwright_call
 from .base import StepContext
 
 ACTION = "press"
@@ -23,11 +23,13 @@ class Params(BaseModel):
 def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
     params: Params = step.params
     if params.target is not None:
-        resolved = resolve_or_timeout(ctx, params.target)
-        playwright_call(
+        perform(
             "按键",
-            lambda: resolved.first.press(params.value, timeout=ctx.timeout_ms),
+            params.target,
             ctx,
+            lambda resolved: resolved.first.press(
+                params.value, timeout=ctx.timeout_ms
+            ),
         )
         ctx.log(f"在元素上按下 {params.value}")
     else:

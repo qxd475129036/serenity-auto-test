@@ -78,7 +78,7 @@ class StepContext:
 | `click` | 点击 | ❌ | `target`、`button`、`click_count` | 先等元素可见再点击 |
 | `fill` | 输入 | ❌ | `target`、`value`、`clear` | 默认覆盖，`clear: false` 追加输入 |
 | `select` | 下拉选择 | ❌ | `target`、`value` **或** `label` | 二选一 |
-| `wait_for` | 等待元素 | ✅ | `target`、`state` | `visible/hidden/attached/detached` |
+| `wait_for` | 等待元素 | ✅ | `target`、`state` | `visible/hidden/attached/detached/enabled/disabled` |
 | `assert` | 断言 | ❌ | `target`/`text`/`value`/`attr`/`url_contains`、`state` | 失败不重试 |
 | `screenshot` | 截图 | ✅ | `name`、`full_page` | 始终执行 |
 | `extract` | 提取数据 | ✅ | `target`、`as`、`attr`、`all` | 结果写入模板变量 |

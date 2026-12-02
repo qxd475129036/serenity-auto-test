@@ -4,7 +4,7 @@ import pytest
 from playwright.sync_api import Page
 from pydantic import ValidationError
 
-from core.errors import LocatorInvalid, StepAmbiguity
+from core.errors import LocatorInvalid, LocatorTimeout, StepAmbiguity
 from core.locator import FrameSpec, Target, resolve, wait_absent
 
 
@@ -33,6 +33,80 @@ def test_priority_testid_first(page: Page) -> None:
 def test_fallback_to_css(page: Page) -> None:
     resolved = resolve(page, Target(testid="missing", css="#save-btn"), 1000)
     assert resolved.strategy == "css"
+
+
+def test_ambiguous_strategy_falls_back_to_unique(page: Page) -> None:
+    """高优先级策略命中多个元素时，继续尝试更精确的后备策略，而不是直接报歧义。"""
+    resolved = resolve(page, Target(testid="delete", css="#login-btn"), 1000)
+    assert resolved.strategy == "css"
+    assert resolved.first.inner_text() == "Login"
+
+
+def test_xpath_preferred_over_css(page: Page) -> None:
+    resolved = resolve(
+        page,
+        Target(xpath="//button[@data-test='save']", css="#login-btn"),
+        1000,
+    )
+    assert resolved.strategy == "xpath"
+    assert resolved.first.inner_text() == "Save"
+
+
+def test_xpath_disambiguates_ambiguous_testid(page: Page) -> None:
+    resolved = resolve(
+        page,
+        Target(testid="delete", xpath="//button[@data-test='delete'][2]"),
+        1000,
+    )
+    assert resolved.strategy == "xpath"
+    assert resolved.first.inner_text() == "Delete B"
+
+
+def test_index_beyond_available_count_is_not_silently_reused(page: Page) -> None:
+    """显式 index 超出命中数时应继续等待，而不是把唯一元素当成第 N 个。"""
+    with pytest.raises(LocatorTimeout):
+        resolve(page, Target(testid="save", index=2), 400)
+
+
+def test_multi_strategy_target_falls_back_in_priority_order(page: Page) -> None:
+    """录制器现在会写入多策略；testid 歧义时按 role → xpath → css 继续兜底。"""
+    target = Target(
+        testid="delete",
+        role="button",
+        name="Login",
+        text="Login",
+        xpath="//*[@id='login-btn']",
+        css="#login-btn",
+        exact=True,
+    )
+    resolved = resolve(page, target, 1000)
+    assert resolved.strategy == "role"
+    assert resolved.first.get_attribute("id") == "login-btn"
+
+    target = Target(
+        testid="delete",
+        role="button",
+        name="Not Exist",
+        text="Not Exist",
+        xpath="//*[@id='login-btn']",
+        css="#does-not-exist",
+        exact=True,
+    )
+    resolved = resolve(page, target, 1000)
+    assert resolved.strategy == "xpath"
+    assert resolved.first.get_attribute("id") == "login-btn"
+
+
+def test_ambiguity_reported_only_when_every_strategy_is_ambiguous(page: Page) -> None:
+    with pytest.raises(StepAmbiguity) as info:
+        resolve(
+            page,
+            Target(testid="delete", xpath="//button[@data-test='delete']"),
+            800,
+        )
+    message = str(info.value)
+    assert "3 个元素" in message
+    assert "testid=3" in message and "xpath=3" in message
 
 
 def test_role_and_name(page: Page) -> None:
