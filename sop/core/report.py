@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import io
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -87,6 +88,25 @@ _I18N: dict[str, dict[str, str]] = {
         "footer_short": "由 sop v{v} 生成",
         "lightbox_close": "关闭",
         "lightbox_alt": "截图预览",
+        # 步骤名称（录制器写入 YAML 的固定文案；用户自定义名称原样保留）
+        "name.goto": "打开页面",
+        "name.click": "点击 {label}",
+        "name.fill": "输入 {label}",
+        "name.select": "选择 {label}",
+        "name.wait_for": "等待 {label} 出现",
+        "name.assert_enabled": "等待 {label} 可用",
+        "name.assert_value": "断言 {label} 的值",
+        "name.assert_visible": "断言 {label} 可见",
+        "name.assert_text": "断言文本 {text}",
+        "name.extract": "提取 {label}",
+        "name.screenshot": "截图 {n}",
+        "name.switch_tab": "切换到标签页 {n}",
+        "name.new_tab": "打开并接管 {label}",
+        "name.dialog": "处理 {kind} 的对话框",
+        "name.dialog_plain": "处理对话框",
+        "name.close_tab": "关闭标签",
+        "name.recorded_description": "由 sop record 录制",
+        "figure.failure": "失败现场",
         # index 页
         "index.title": "运行历史",
         "index.brand": "sop · run history",
@@ -163,6 +183,25 @@ _I18N: dict[str, dict[str, str]] = {
         "footer_short": "sop v{v} で生成",
         "lightbox_close": "閉じる",
         "lightbox_alt": "スクリーンショットプレビュー",
+        # ステップ名（レコーダーが YAML に書き込む固定文言）
+        "name.goto": "ページを開く",
+        "name.click": "{label} をクリック",
+        "name.fill": "{label} を入力",
+        "name.select": "{label} を選択",
+        "name.wait_for": "{label} の表示を待機",
+        "name.assert_enabled": "{label} が有効になるのを待機",
+        "name.assert_value": "{label} の値を検証",
+        "name.assert_visible": "{label} が表示されていることを検証",
+        "name.assert_text": "テキストを検証: {text}",
+        "name.extract": "{label} を抽出",
+        "name.screenshot": "スクリーンショット {n}",
+        "name.switch_tab": "タブ {n} に切り替え",
+        "name.new_tab": "{label} を開いて引き継ぐ",
+        "name.dialog": "{kind} ダイアログを処理",
+        "name.dialog_plain": "ダイアログを処理",
+        "name.close_tab": "タブを閉じる",
+        "name.recorded_description": "sop record で記録",
+        "figure.failure": "失敗現場",
         # index
         "index.title": "実行履歴",
         "index.brand": "sop · run history",
@@ -212,6 +251,54 @@ def _status_text(lang: str, status: str) -> str:
     return status
 
 
+# 录制器写进 YAML 的步骤名称模板；仅在展示时翻译，用户自定义名称原样保留。
+_NAME_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^打开页面$"), "name.goto"),
+    (re.compile(r"^点击 (?P<label>.+)$"), "name.click"),
+    (re.compile(r"^输入 (?P<label>.+)$"), "name.fill"),
+    (re.compile(r"^选择 (?P<label>.+)$"), "name.select"),
+    (re.compile(r"^等待 (?P<label>.+) 出现$"), "name.wait_for"),
+    (re.compile(r"^等待 (?P<label>.+) 可用$"), "name.assert_enabled"),
+    (re.compile(r"^断言 (?P<label>.+) 的值$"), "name.assert_value"),
+    (re.compile(r"^断言 (?P<label>.+) 可见$"), "name.assert_visible"),
+    (re.compile(r"^断言文本 (?P<text>.+)$"), "name.assert_text"),
+    (re.compile(r"^提取 (?P<label>.+)$"), "name.extract"),
+    (re.compile(r"^截图 (?P<n>\d+)$"), "name.screenshot"),
+    (re.compile(r"^切换到标签页 (?P<n>\d+)$"), "name.switch_tab"),
+    (re.compile(r"^打开并接管 (?P<label>.+)$"), "name.new_tab"),
+    (re.compile(r"^处理 (?P<kind>.+) 的对话框$"), "name.dialog"),
+    (re.compile(r"^处理对话框$"), "name.dialog_plain"),
+    (re.compile(r"^关闭标签$"), "name.close_tab"),
+)
+
+_FULL_PAGE_SUFFIX = "-全页"
+_FAILURE_SUFFIX = "-失败现场"
+
+
+def _localize_name(lang: str, text: str) -> str:
+    """把录制器生成的固定步骤名称翻成目标语言；命中不了就返回原文。"""
+    if not text or lang == "zh-CN":
+        return text
+    for pattern, key in _NAME_RULES:
+        matched = pattern.match(text)
+        if matched:
+            return _t(lang, key, **matched.groupdict())
+    if text == _t("zh-CN", "name.recorded_description"):
+        return _t(lang, "name.recorded_description")
+    return text
+
+
+def _shot_label(lang: str, label: str) -> tuple[str, str]:
+    """拆掉证据后缀并翻译：返回（名称, 需要追加的后缀文案）。"""
+    suffix = ""
+    if label.endswith(_FULL_PAGE_SUFFIX):
+        label = label[: -len(_FULL_PAGE_SUFFIX)]
+    elif label.endswith(_FAILURE_SUFFIX):
+        label = label[: -len(_FAILURE_SUFFIX)]
+        suffix = f" · {_t(lang, 'figure.failure')}"
+    return _localize_name(lang, label), suffix
+
+
 def _format_duration(seconds: float) -> str:
     if seconds >= 60:
         minutes = int(seconds // 60)
@@ -242,9 +329,13 @@ def _thumbnail_data_uri(path: Path, size: tuple[int, int] = (480, 320)) -> str |
         return None
 
 
-def _shot_payload(shot: Shot, report_dir: Path, embed: str) -> dict[str, Any]:
+def _shot_payload(
+    shot: Shot, report_dir: Path, embed: str, lang: str
+) -> dict[str, Any]:
+    label, suffix = _shot_label(lang, shot.label)
     payload: dict[str, Any] = {
-        "label": shot.label,
+        "label": label,
+        "suffix": suffix,
         "file": shot.path.name,
         "rel": _relative(shot.path, report_dir),
         "href": _relative(shot.path, report_dir),
@@ -282,7 +373,7 @@ def _step_payload(step: StepResult, report_dir: Path, embed: str, lang: str) -> 
         "index": step.index,
         "action": step.action,
         "action_label": step.action_label,
-        "name": step.name,
+        "name": _localize_name(lang, step.name),
         "status": step.status,
         "status_text": _status_text(lang, step.status),
         "duration": step.duration,
@@ -295,7 +386,7 @@ def _step_payload(step: StepResult, report_dir: Path, embed: str, lang: str) -> 
         "strategies": step.strategies,
         "targets": step.targets,
         "logs": step.logs,
-        "shots": [_shot_payload(shot, report_dir, embed) for shot in step.shots],
+        "shots": [_shot_payload(shot, report_dir, embed, lang) for shot in step.shots],
         "failure": failure,
     }
 
@@ -317,7 +408,7 @@ def _flow_payload(
     total_locators = sum(strategy_counts.values())
     return {
         "name": flow.name,
-        "description": flow.description,
+        "description": _localize_name(lang, flow.description),
         "ok": flow.ok,
         "status": flow.status,
         "status_text": _status_text(lang, flow.status),

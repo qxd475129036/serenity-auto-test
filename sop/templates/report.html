@@ -482,7 +482,7 @@
               {% else %}
               <a class="shot-link" href="{{ shot.href }}" target="_blank" rel="noopener">{{ _t["figure_open_original"].format(name=shot.file) }}</a>
               {% endif %}
-              <figcaption>{{ shot.label }}{% if shot.full_page %} · {{ _t["figure_full_page"] }}{% endif %}</figcaption>
+              <figcaption>{{ shot.label }}{{ shot.suffix }}{% if shot.full_page %} · {{ _t["figure_full_page"] }}{% endif %}</figcaption>
             </figure>
             {% endfor %}
           </div>
@@ -547,12 +547,18 @@
     var dialog = document.getElementById('lightbox');
     var preview = document.getElementById('lightbox-img');
     document.querySelectorAll('img.shot').forEach(function (img) {
-      img.addEventListener('click', function () {
-        preview.src = img.src;
+      img.addEventListener('click', function (event) {
+        // 普通点击只开大图预览；Ctrl/Cmd/Shift 点击保留「新标签页打开原图」
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        var link = img.closest('a');
+        var full = link ? link.getAttribute('href') : '';
+        preview.src = full || img.src;
+        preview.alt = img.alt;
         if (typeof dialog.showModal === 'function') {
           dialog.showModal();
         } else {
-          window.open(img.src, '_blank');
+          window.open(preview.src, '_blank');
         }
       });
     });

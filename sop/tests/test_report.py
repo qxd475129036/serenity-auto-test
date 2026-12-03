@@ -9,7 +9,14 @@ from PIL import Image
 
 from core.evidence import Shot
 from core.redact import Redactor
-from core.report import _I18N, LANGS, write_index, write_report
+from core.report import (
+    _I18N,
+    LANGS,
+    _localize_name,
+    _shot_label,
+    write_index,
+    write_report,
+)
 from core.result import FlowResult, StepResult, write_result
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -83,6 +90,65 @@ def test_report_shows_strategy_distribution(tmp_path: Path) -> None:
     )
     assert "定位策略命中分布" in html
     assert "兜底使用率" in html
+
+
+def test_report_image_click_opens_lightbox_without_new_tab(
+    tmp_path: Path, browser
+) -> None:  # type: ignore[no-untyped-def]
+    flow = _result(tmp_path)
+    output = write_report([flow], tmp_path / "report.html", REPO_ROOT)
+    page = browser.new_page()
+    popups: list[str] = []
+    page.context.on("page", lambda new_page: popups.append(new_page.url))
+    try:
+        page.goto(output.as_uri())
+        page.locator("details.flow-card").evaluate("el => { el.open = true; }")
+        page.click("img.shot")
+        page.wait_for_timeout(500)
+        # 普通点击只弹预览层，加载原图，且不会额外打开新标签页
+        assert page.locator("dialog#lightbox[open]").count() == 1
+        assert page.locator("#lightbox-img").get_attribute("src") == "01-测试.png"
+        assert page.locator("#lightbox-img").evaluate(
+            "img => img.complete && img.naturalWidth > 0"
+        )
+        assert popups == []
+    finally:
+        page.close()
+
+
+def test_recorded_step_names_are_localized() -> None:
+    assert _localize_name("ja", "打开页面") == "ページを開く"
+    assert _localize_name("ja", "输入 username") == "username を入力"
+    assert _localize_name("ja", "点击 保存") == "保存 をクリック"
+    assert _localize_name("ja", "等待 保存 可用") == "保存 が有効になるのを待機"
+    assert _localize_name("ja", "断言 用户名 可见") == "用户名 が表示されていることを検証"
+    assert _localize_name("ja", "截图 2") == "スクリーンショット 2"
+    assert _localize_name("ja", "切换到标签页 1") == "タブ 1 に切り替え"
+    assert _localize_name("ja", "打开并接管 login-button") == "login-button を開いて引き継ぐ"
+    assert _localize_name("ja", "处理 Confirm 的对话框") == "Confirm ダイアログを処理"
+    assert _localize_name("ja", "处理对话框") == "ダイアログを処理"
+    assert _localize_name("ja", "由 sop record 录制") == "sop record で記録"
+    # 中文报告与用户自定义名称保持原样
+    assert _localize_name("zh-CN", "输入 username") == "输入 username"
+    assert _localize_name("ja", "我的自定义步骤") == "我的自定义步骤"
+
+
+def test_shot_label_suffix_is_split() -> None:
+    assert _shot_label("zh-CN", "点击 保存-全页") == ("点击 保存", "")
+    assert _shot_label("ja", "打开页面-失败现场") == ("ページを開く", " · 失敗現場")
+
+
+def test_report_renders_localized_step_name(tmp_path: Path) -> None:
+    flow = _result(tmp_path)
+    flow.steps[0].name = "打开页面"
+    flow.steps[0].shots[0].label = "打开页面-全页"
+    flow.steps[0].shots[0].full_page = True
+    html = write_report(
+        [flow], tmp_path / "report.html", REPO_ROOT, embed="none", lang="ja"
+    ).read_text(encoding="utf-8")
+    assert "ページを開く" in html
+    assert "打开页面" not in html
+    assert "· 全体" in html
 
 
 def test_redactor_replaces_secret_values() -> None:

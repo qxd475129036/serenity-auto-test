@@ -165,6 +165,8 @@ class FailureEvidence:
 - 切换方式：`--lang ja`（`run` / `report` / `clean` 均支持），`write_report` / `write_index`
   也可直接传 `lang=`；
 - 状态映射：`passed→通过/成功`、`failed→失败`、`warn→警告`、`skipped→跳过`；
+- 步骤名称：录制器写入的固定文案（打开页面 / 点击 X / 输入 X / 截图 N / 切换到标签页 N）
+  由 `name.*` 模板翻译，用户自定义名称原样保留；截图标题的「全页 / 失败现场」后缀同样跟随语言；
 - 模板中引用的每个 `_t[...]` 键在两种语言下都必须存在，由
   `tests/test_report.py::test_template_i18n_keys_are_complete` 保证；
 - 新增语言只需在 `_I18N` 中补齐同名字典，并加入 `LANGS`。

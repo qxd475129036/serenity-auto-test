@@ -329,6 +329,7 @@ sop record http://localhost:8080 --env local --out flows/05_recorded.yaml
 - 点击后按钮进入 disabled 再恢复的异步操作，录制器会自动补一条 `assert state: enabled`
 - 相同定位会收敛到顶部 `locators:`，后续手工修改只需改一处
 - iframe 内的元素自动带 `frame`（优先用 iframe 的 `name`，没有 name 时用 URL）
+- 点开的**新标签页**同样有右下角浮层；录制器会自动补 `new_tab`（触发点击被原地改写）或 `switch_tab {index}`，录出的流程可直接回放
 
 ### 录制原生对话框
 
