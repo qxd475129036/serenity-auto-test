@@ -42,7 +42,7 @@ class RecordOptions:
 ## 3. 网页端采集脚本
 
 `build_init_script(test_id_attribute)` 生成注入脚本（`_INIT_SCRIPT`），
-通过 `page.add_init_script(...)` 注入到每个页面与 iframe。脚本能力：
+通过 `context.add_init_script(...)` 注入到每个页面与 iframe（含录制中弹出的新标签页）。脚本能力：
 
 ### 3.1 事件采集
 
@@ -54,7 +54,7 @@ class RecordOptions:
 | change（input/textarea） | 输入框失焦变化 | `fill`（带 `source`，用于粘贴溯源） |
 | keydown | Alt+S/W/A/X/E | 截图 / 等待 / 断言 / 提取 / 结束 |
 
-事件通过 `page.expose_binding("__sop_emit", recorder._on_event)` 回传 Python；
+事件通过 `context.expose_binding("__sop_emit", recorder._on_event)` 回传 Python；
 浮层通过 `__sop_vars` 拉取当前已提取变量列表（页面导航后重新拉取）。
 
 ### 3.2 浮层与快捷键
@@ -108,6 +108,15 @@ prompt 选择确定时额外写入 `prompt_text`；非点击触发的弹窗仍�
 - `uniqueCss` 优先 id，其次稳定 `data-*`，最后逐级拼 `nth-of-type`。
 - `uniqueXpath` 优先唯一 id，其次唯一稳定 `data-*`，再尝试最近唯一祖先锚点下的相对路径，
   最后退回绝对路径；同时用 `xpathCount` 记录命中数。
+
+### 3.6 多标签页（录制期间弹出的新页面）
+
+绑定与注入脚本挂在 `BrowserContext` 上，所以 `target=_blank` / `window.open` 弹出的新标签页同样有浮层与
+`__sop_emit` / `__sop_vars`。`Recorder` 通过 `context.on("page", ...)` 接管新页面：
+
+- 弹窗由刚记录的点击触发时，把该 `click` 步骤原地改写成 `new_tab`（回放用 `expect_page` 等新页面）；
+- 用户在其它标签页操作时，按 `context.pages` 创建顺序补 `switch_tab {index: N}`；
+- 只要还有任一标签页存活，录制主循环就继续，不会因原标签页关闭而提前结束。
 
 ## 4. 定位生成（Python 侧）
 

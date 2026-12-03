@@ -531,6 +531,10 @@ class Recorder:
         self._variables: list[tuple[str, str]] = []
         self._async_seen: set[str] = set()
         self._goto_raw: str | None = None
+        # 最近一次产生录制事件的页面；跨标签页时据此补 switch_tab。
+        self._record_page: Page | None = None
+        # 已绑定 dialog 的页面，避免 context 的 page 事件与显式绑定重复注册。
+        self._bound_pages: set[Page] = set()
         # 最近一次点击步骤；若该点击随后触发原生弹窗，会原地改写成 dialog 步骤。
         self._pending_click: tuple[dict[str, Any], str] | None = None
 
@@ -545,10 +549,37 @@ class Recorder:
 
     def _on_event(self, source: dict[str, Any], payload: Any) -> Any:
         try:
+            self._sync_page(source, payload)
             return self._handle(payload)
         except Exception as exc:  # noqa: BLE001 - 录制过程中不能因为单个事件崩掉
             self._warn(f"录制事件处理失败: {exc}")
             return None
+
+    def _sync_page(self, source: dict[str, Any], payload: Any) -> None:
+        """事件来自另一个标签页时补一条 switch_tab，保证回放跑在正确页面。"""
+        if self.builder is None or not isinstance(source, dict):
+            return
+        # 浮层控制类事件不产生页面动作，不应触发切换
+        if not isinstance(payload, dict) or payload.get("type") in {
+            "stop",
+            "delete_variable",
+            "async_ready",
+        }:
+            return
+        page = source.get("page")
+        if not isinstance(page, Page):
+            return
+        if self._record_page is None:
+            self._record_page = page
+            return
+        if page is self._record_page:
+            return
+        pages = page.context.pages
+        if page not in pages:
+            return
+        self._record_page = page
+        index = pages.index(page) + 1
+        self.builder.add("switch_tab", name=f"切换到标签页 {index}", index=index)
 
     def _vars_payload(self, source: Any = None) -> dict[str, Any]:
         """浮层变量列表面板的数据源；跨页面导航后由页面脚本重新拉取。"""
@@ -692,6 +723,39 @@ class Recorder:
             if step.get("action") == "extract" and step.get("as") == name:
                 self.builder.steps.pop(index)
                 break
+
+    def _bind_page(self, page: Page) -> None:
+        if page in self._bound_pages:
+            return
+        self._bound_pages.add(page)
+        page.on("dialog", self._on_dialog)
+
+    def _on_new_page(self, page: Page) -> None:
+        """新标签页：绑定弹窗处理，并尝试把触发它的点击改写成 new_tab。"""
+        self._bind_page(page)
+        # context.new_page() 自身也会触发 page 事件；首个页面由 _run 负责初始化。
+        if self._record_page is None or self._record_page is page:
+            return
+        self.page = page
+        if self._convert_pending_click(page):
+            self.console.line("检测到新标签页，已接管并继续录制")
+        else:
+            self.console.line("检测到新标签页，右下角浮层已就绪")
+
+    def _convert_pending_click(self, page: Page) -> bool:
+        """把刚触发弹窗的 click 步骤改写成 new_tab，回放时用 expect_page 等新页面。"""
+        if self.builder is None or self._pending_click is None:
+            return False
+        step, label = self._pending_click
+        self._pending_click = None
+        if not self.builder.steps or self.builder.steps[-1] is not step:
+            return False
+        if step.get("action") != "click":
+            return False
+        step["action"] = "new_tab"
+        step["name"] = f"打开并接管 {label}"
+        self._record_page = page
+        return True
 
     def _on_dialog(self, dialog: Any) -> None:
         """录制时询问用户如何处理原生弹窗，并把决策写回触发它的点击步骤。"""
@@ -899,18 +963,23 @@ class Recorder:
                 context_kwargs["storage_state"] = str(state_path)
 
         context = browser.new_context(**context_kwargs)
+        # 绑定与采集脚本挂到 context：新标签页与所有 iframe 自动生效
+        context.expose_binding("__sop_emit", self._on_event)
+        context.expose_binding("__sop_vars", self._vars_payload)
+        context.add_init_script(
+            build_init_script(self.env.browser.test_id_attribute, overlay=True)
+        )
+        context.on("page", self._on_new_page)
+
         page = context.new_page()
         self.page = page
-        page.expose_binding("__sop_emit", self._on_event)
-        page.expose_binding("__sop_vars", self._vars_payload)
-        page.add_init_script(
-        build_init_script(self.env.browser.test_id_attribute, overlay=True)
-    )
-        page.on("dialog", self._on_dialog)
+        self._record_page = page
+        self._bind_page(page)
 
         self.console.header(f"sop record · {options.url} · {options.browser}")
         self.console.line(
             "在浏览器里正常操作；右下角浮层可截图/等待/断言/提取/结束，"
+            "新弹出的标签页同样有浮层并会自动补 new_tab/switch_tab 步骤；"
             "提取的变量会列在浮层按钮上方（最多完整显示 10 条，超出可滚动），"
             "点击可填入当前输入框，点 × 可删除；"
             "遇到 alert/confirm/prompt 会在终端询问确定/取消；"
@@ -927,11 +996,13 @@ class Recorder:
 
         try:
             while not self.done:
-                page.wait_for_timeout(150)
-                if page.is_closed():
+                live = [item for item in context.pages if not item.is_closed()]
+                if not live:
                     break
-        except PlaywrightError:
-            pass
+                try:
+                    live[-1].wait_for_timeout(150)
+                except PlaywrightError:
+                    continue
         except KeyboardInterrupt:
             self.console.warn("录制已中断，保存已录内容")
 

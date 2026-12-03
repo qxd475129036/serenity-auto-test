@@ -423,6 +423,45 @@ def test_record_session_end_to_end(tmp_path: Path, playwright_instance) -> None:
     assert recorder.validation_ok is True
 
 
+def test_record_new_tab_keeps_overlay_and_records_tab_step(
+    tmp_path: Path, playwright_instance
+) -> None:  # type: ignore[no-untyped-def]
+    env = EnvConfig(name="dev", browser=BrowserConfig(test_id_attribute="data-test"))
+    options = RecordOptions(
+        url=FIXTURE.as_uri(), out=tmp_path / "newtab.yaml", headless=True
+    )
+    recorder = Recorder(REPO_ROOT, env)
+
+    def on_ready(page) -> None:  # type: ignore[no-untyped-def]
+        with page.context.expect_page() as info:
+            page.click('[data-test="open-tab"]')
+        popup = info.value
+        popup.wait_for_load_state()
+        # 新标签页同样注入浮层与 __sop_vars 绑定
+        assert popup.locator("[data-sop-act=shot]").count() == 1
+        assert popup.evaluate("typeof window.__sop_vars") == "function"
+        popup.click("[data-sop-act=shot]")
+        # 切回原标签页继续操作，再回到新标签页结束录制
+        page.bring_to_front()
+        page.click("#save-btn")
+        popup.bring_to_front()
+        popup.click("[data-sop-act=stop]")
+
+    out = recorder.run(options, on_ready=on_ready, playwright=playwright_instance)
+    flow = load_flow(out, REPO_ROOT)
+    actions = [step.action for step in flow.steps]
+
+    assert actions[0] == "goto"
+    assert "screenshot" in actions
+    # 点击触发弹窗时改写为 new_tab；事件顺序不同则退化为 switch_tab
+    assert {"new_tab", "switch_tab"} & set(actions)
+    # 切回原标签页会补 switch_tab index=1；结束录制本身不再产生多余的 switch_tab
+    assert actions[-1] == "click"
+    switches = [step for step in flow.steps if step.action == "switch_tab"]
+    assert switches and switches[0].params.index == 1  # type: ignore[attr-defined]
+    assert validate_flow(flow, REPO_ROOT) == []
+
+
 def test_record_extract_and_paste_uses_variable(
     tmp_path: Path, playwright_instance
 ) -> None:  # type: ignore[no-untyped-def]
