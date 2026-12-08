@@ -4,6 +4,7 @@ import time
 from time import monotonic
 
 from pydantic import BaseModel, ConfigDict
+from playwright.sync_api import Error as PlaywrightError
 
 from ..errors import StepTimeout
 from ..locator import Target
@@ -104,11 +105,35 @@ def run(step, ctx: StepContext) -> None:  # type: ignore[no-untyped-def]
             "追加输入",
             params.target,
             ctx,
-            lambda resolved: resolved.first.press_sequentially(
-                text, timeout=ctx.timeout_ms
+            lambda resolved: _type_and_commit(
+                resolved.first, text, ctx.timeout_ms
             ),
         )
     ctx.log(f"已输入: {short(text)}")
+
+
+def _fill_and_commit(locator, text: str, timeout_ms: int) -> None:  # type: ignore[no-untyped-def]
+    locator.fill(text, timeout=timeout_ms)
+    _commit_change(locator, timeout_ms)
+
+
+def _type_and_commit(locator, text: str, timeout_ms: int) -> None:  # type: ignore[no-untyped-def]
+    locator.press_sequentially(text, timeout=timeout_ms)
+    _commit_change(locator, timeout_ms)
+
+
+def _commit_change(locator, timeout_ms: int) -> None:  # type: ignore[no-untyped-def]
+    """失焦触发浏览器原生 change 事件。
+
+    Playwright 的 fill 只派发 input，不派发 change；而日期选择器等控件
+    依赖 change 把显示文本解析成内部值。blur 让浏览器自己派发原生 change
+    （isTrusted=true），比手工 dispatchEvent 更贴近真实操作、兼容性更好。
+    """
+    try:
+        locator.blur(timeout=timeout_ms)
+    except PlaywrightError:
+        # 元素不可聚焦或已被卸载时没有 change 语义，交给后续校验判断。
+        pass
 
 
 def _fill_clear(target: Target, text: str, ctx: StepContext) -> None:
@@ -138,12 +163,12 @@ def _fill_clear(target: Target, text: str, ctx: StepContext) -> None:
             time.sleep(min(0.05 * attempts, 0.2))
             continue
 
-        # 普通输入框：填入 + 稳定性观察，覆盖其它异步重置类控件
+        # 普通输入框：填入 → 失焦触发 change → 稳定性观察
         perform(
             "输入",
             target,
             ctx,
-            lambda r: r.first.fill(text, timeout=remaining_ms),
+            lambda r: _fill_and_commit(r.first, text, remaining_ms),
             state="visible",
             timeout_ms=remaining_ms,
         )
@@ -214,14 +239,21 @@ def _scombobox_timeout_message(text: str, ctx: StepContext, detail: dict) -> str
 def _value_stays(
     target: Target, text: str, ctx: StepContext, deadline: float
 ) -> bool:
-    """连续 _STABLE_PROBES 次回读都等于 text 才算稳定；任一次不一致即返回 False。"""
+    """确认写入的值在观察窗口内没有被清空。
+
+    严格相等是首选；但日期类控件常在 change 时把输入规范化
+    （如 2026-12-08 → 2026/12/08），因此非空即视为已生效，
+    只把「被重置为空」当作失败。
+    """
     for i in range(_STABLE_PROBES):
         if monotonic() >= deadline:
             return False
         remaining_ms = max(int((deadline - monotonic()) * 1000), 100)
         current = _read_input_value(target, ctx, remaining_ms)
-        if current != text:
+        if current is None:
             return False
+        if current != text:
+            return bool(current.strip())
         if i < _STABLE_PROBES - 1:
             time.sleep(_STABLE_INTERVAL)
     return True

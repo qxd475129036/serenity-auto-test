@@ -103,9 +103,12 @@ class Params(BaseModel):
 - 都先 `resolve_or_timeout(ctx, params.target)` 再对 `resolved.first` 操作。
 - `click`：`click(button=..., click_count=...)`。
 - `fill`：`clear=True` 用 `fill(text)`；否则 `press_sequentially(text)` 追加输入。
-  填入后会回读确认值未被页面异步重置（被重置则在超时预算内重试）；命中
-  jquery-simple-combobox（`.scombobox-display`）时走专属路径：先等下拉选项加载完成，
-  再优先调插件 `val()` 写入并校验隐藏值 `.scombobox-value`，文本与选项不匹配时快速失败。
+  写入后会失焦触发浏览器原生 `change`（Playwright 的 `fill` 只派发 `input`，
+  日期选择器等控件靠 `change` 把显示文本解析成内部值），再回读确认值未被清空
+  （被清空则在超时预算内重试）；`change` 里值被规范化（如 `2026-12-08` →
+  `2026/12/08`）视为成功。命中 jquery-simple-combobox（`.scombobox-display`）时
+  走专属路径：先等下拉选项加载完成，再优先调插件 `val()` 写入并校验隐藏值
+  `.scombobox-value`，文本与选项不匹配时快速失败。
 - `select`：`model_validator` 强制 `value` / `label` 二选一。
 
 ### 4.3 `wait_for`

@@ -37,6 +37,9 @@ FIXTURE = (Path(__file__).parent / "fixtures" / "page.html").as_uri()
 SCOMBOBOX_FIXTURE = (
     Path(__file__).parent / "fixtures" / "scombobox.html"
 ).as_uri()
+DATEPICKER_FIXTURE = (
+    Path(__file__).parent / "fixtures" / "datepicker.html"
+).as_uri()
 
 
 def _step(action: str, **params):  # type: ignore[no-untyped-def]
@@ -465,3 +468,45 @@ def test_fill_scombobox_plain_input_still_generic(
     ctx = _context(page, step, tmp_path, timeout_ms=3000)
     fill_step.run(step, ctx)
     assert page.input_value("#username") == "Bob"
+
+
+# ---- 日期选择器：fill 需要触发 change ----
+
+
+def test_fill_triggers_change_event_for_datepicker(
+    page: Page, tmp_path: Path
+) -> None:
+    """change 是日期控件把显示文本解析成内部值的唯一时机。
+
+    Playwright 的 fill 只派发 input，若不在写入后失焦，
+    控件的内部状态会一直是空，提交时值就丢了。
+    """
+    page.goto(DATEPICKER_FIXTURE)
+    step = _step("fill", value="2026-12-08", target={"testid": "date"})
+    ctx = _context(page, step, tmp_path, timeout_ms=3000)
+    fill_step.run(step, ctx)
+    assert page.input_value("#date-input") == "2026-12-08"
+    # 内部状态由 change 事件驱动，能拿到值说明 change 真的被触发了
+    assert page.input_value("#date-state") == "2026-12-08"
+
+
+def test_fill_tolerates_value_reformatted_on_change(
+    page: Page, tmp_path: Path
+) -> None:
+    """控件在 change 里把 2026-12-08 规范成 2026/12/08 时不应判失败。"""
+    page.goto(DATEPICKER_FIXTURE)
+    step = _step("fill", value="2026-12-08", target={"testid": "date-format"})
+    ctx = _context(page, step, tmp_path, timeout_ms=3000)
+    fill_step.run(step, ctx)
+    assert page.input_value("#date-format") == "2026/12/08"
+
+
+def test_fill_fails_when_change_clears_invalid_value(
+    page: Page, tmp_path: Path
+) -> None:
+    """控件在 change 里判定值非法并清空时，应报错而不是默默成功。"""
+    page.goto(DATEPICKER_FIXTURE)
+    step = _step("fill", value="1999-01-01", target={"testid": "date-strict"})
+    ctx = _context(page, step, tmp_path, timeout_ms=800)
+    with pytest.raises(StepTimeout):
+        fill_step.run(step, ctx)
