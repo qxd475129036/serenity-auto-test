@@ -1,0 +1,36 @@
+# 所有批处理应用共用的默认配置。
+# 各项目在自己的 application.yml 中用 spring.config.import 引入：
+#   spring:
+#     config:
+#       import: classpath:batch/batch-defaults.yml
+# 项目内的 application.yml、环境变量、命令行参数都能覆盖这里的值。
+
+spring:
+  main:
+    # 批处理是一次性进程，不启动 Web 容器
+    web-application-type: none
+  batch:
+    job:
+      # 启动即执行（具体作业名由各项目用 spring.batch.job.name 指定）
+      enabled: true
+    jdbc:
+      # Spring Batch 6 使用无资源 JobRepository，不创建 BATCH_* 元数据表
+      initialize-schema: never
+  sql:
+    init:
+      # 启动时不执行任何 .sql 脚本，表结构由外部/DBA 管理（D-005）
+      mode: never
+
+# 数据源连接信息（spring.datasource 与 batch.datasource.<name>.*）按环境配置：
+# 见同目录上一级的 application-{local,dev,stg,prd}.yml。
+
+logging:
+  pattern:
+    console: '%d{yyyy-MM-dd''T''HH:mm:ss.SSSXXX} %5p [${spring.application.name:-}] [%X{run_id:-}] %-40.40logger{39} : %m%n'
+    file: '%d{yyyy-MM-dd''T''HH:mm:ss.SSSXXX} %5p [${spring.application.name:-}] [%X{run_id:-}] %-40.40logger{39} : %m%n'
+  file:
+    name: ${BATCH_LOG_DIR:./logs}/${spring.application.name:batch}/${spring.application.name:batch}.log
+  logback:
+    rollingpolicy:
+      max-file-size: 50MB
+      max-history: 30

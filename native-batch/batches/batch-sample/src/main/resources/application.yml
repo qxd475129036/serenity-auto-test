@@ -1,0 +1,8 @@
+spring:
+  config:
+    import: classpath:batch/batch-defaults.yml
+  application:
+    name: batch-sample
+  batch:
+    job:
+      name: sampleJob

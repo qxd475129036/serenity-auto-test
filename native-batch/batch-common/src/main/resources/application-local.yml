@@ -1,0 +1,35 @@
+# local 环境配置：本地开发（macOS / Windows），启动时传 --spring.profiles.active=local 生效。
+# 所有 batch 项目自动共用，覆盖顺序：环境变量 > 本文件 > 各项目 application.yml > batch-defaults.yml。
+# 数据库地址与驱动用环境变量占位符（模板见根目录 .env.example）；账号、密码不写在本文件，只走环境变量。
+
+logging:
+  level:
+    com.example: DEBUG
+
+spring:
+  datasource:
+    # 主数据源：H2 内存库，按应用名隔离，进程退出即销毁（D-004）
+    url: jdbc:h2:mem:${spring.application.name};DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    hikari:
+      # 批处理单连接即可，按需覆盖
+      maximum-pool-size: 1
+
+# 命名数据源：按前缀区分（如 robin、rsl），
+# 只有显式声明了对应 @Configuration 的项目才会真正装配这些数据源。
+batch:
+  datasource:
+    robin:
+      # 默认 H2 内存库；环境地址/驱动用 ROBIN_DB_URL、ROBIN_DB_DRIVER 覆盖
+      url: ${ROBIN_DB_URL:jdbc:h2:mem:robin;DB_CLOSE_DELAY=-1}
+      driver-class-name: ${ROBIN_DB_DRIVER:org.h2.Driver}
+      hikari:
+        maximum-pool-size: 1
+    rsl:
+      # 默认 SQLite 文件库；RSL_DB_URL 覆盖整段 URL，未设置时用 RSL_DB_PATH 拼 SQLite URL
+      url: ${RSL_DB_URL:jdbc:sqlite:${RSL_DB_PATH:./data/rsl.db}}
+      driver-class-name: ${RSL_DB_DRIVER:org.sqlite.JDBC}
+      hikari:
+        # SQLite 是单写者，连接池给 1 即可
+        maximum-pool-size: 1
+        connection-init-sql: 'PRAGMA busy_timeout=5000'
